@@ -1,0 +1,55 @@
+services:
+  # 監控退票 — 持續掃描直到搶到
+  monitor:
+    build: .
+    container_name: thsr-monitor
+    restart: unless-stopped
+    command:
+      - monitor
+      - --from
+      - 台北
+      - --to
+      - 左營
+      - --date
+      - "2026/04/03"
+      - --time-range
+      - "06:00-12:00"
+      - --adult
+      - "2"
+      - --id
+      - ${THSR_ID}
+      - --phone
+      - ${THSR_PHONE}
+      - --email
+      - ${THSR_EMAIL}
+    env_file: .env
+
+  # 搶開賣票 — 等到 00:00 並發搶票
+  rush:
+    build: .
+    container_name: thsr-rush
+    restart: "no"
+    command:
+      - book
+      - --from
+      - 台北
+      - --to
+      - 左營
+      - --date
+      - "2026/04/23"
+      - --time
+      - "08:00"
+      - --adult
+      - "2"
+      - --wait
+      - --concurrent
+      - "5"
+      - --retry
+      - "15"
+      - --id
+      - ${THSR_ID}
+      - --phone
+      - ${THSR_PHONE}
+      - --email
+      - ${THSR_EMAIL}
+    env_file: .env
