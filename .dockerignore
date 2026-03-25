@@ -1,0 +1,7 @@
+.venv/
+.git/
+__pycache__/
+*.pyc
+ocr/thsr_weights.npz
+ocr/thsr_prediction_model_250827.keras
+ocr/convert_to_onnx.py
