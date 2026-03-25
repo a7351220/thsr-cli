@@ -252,6 +252,19 @@ def _interactive_book_or_monitor(mode: str):
             _save_config({"id": pid, "phone": phone, "email": email})
             print("已儲存到 ~/.thsr-cli.json")
 
+    # book 模式：是否等 00:00 搶票
+    wait_midnight = False
+    concurrent = 3
+    if mode == "book":
+        wait_sel = _interactive_select("搶票策略：", [
+            "直接訂票（現在就訂）",
+            "等 00:00 開賣搶票（並發模式）",
+        ])
+        if "00:00" in wait_sel:
+            wait_midnight = True
+            conc_str = input("並發 session 數 (預設 3): ").strip()
+            concurrent = int(conc_str) if conc_str.isdigit() and int(conc_str) > 0 else 3
+
     # 確認
     print(f"\n{'─'*40}")
     print(f"  {from_station} → {to_station}")
@@ -259,6 +272,10 @@ def _interactive_book_or_monitor(mode: str):
     print(f"  時間: {time_range or time_val}")
     print(f"  票數: 成人 x{adult}")
     print(f"  座位: {seat_sel}")
+    if wait_midnight:
+        print(f"  策略: 等 00:00 搶票 ({concurrent} 並發)")
+    elif mode == "monitor":
+        print(f"  策略: 持續監控退票")
     print(f"{'─'*40}")
     confirm = input("確認開始？[Y/n]: ").strip()
     if confirm.lower() == "n":
@@ -276,35 +293,18 @@ def _interactive_book_or_monitor(mode: str):
         if time_range:
             parts = time_range.split("-")
             filter_range = (_time_to_minutes(parts[0]), _time_to_minutes(parts[1]))
-
-        _log(f"監控模式啟動: {from_station}→{to_station} {date_val} {time_range}")
-        _log("按 Ctrl+C 停止\n")
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                result = book_once(
-                    from_station=from_id, to_station=to_id, date=date_val,
-                    time_val=time_form, adult=adult, personal_id=pid,
-                    phone=phone, email=email, seat_prefer=seat_code,
-                    train_filter_range=filter_range,
-                )
-                if result.success:
-                    _log(f"搶票成功! {result.detail}")
-                    _beep()
-                    return
-                _log(f"#{attempt} {result.error}")
-                if "驗證碼" in result.error or "security code" in result.error.lower():
-                    continue
-                wait = random.uniform(30, 90)
-                _log(f"等待 {wait:.0f} 秒...")
-                time.sleep(wait)
-            except KeyboardInterrupt:
-                _log("已停止監控")
-                return
-            except Exception as e:
-                _log(f"未預期錯誤: {e}")
-                time.sleep(10)
+        _monitor_loop(
+            from_id, to_id, from_station, to_station, date_val, time_form,
+            time_range, adult, pid, phone, email, seat_code, filter_range,
+        )
+    elif wait_midnight:
+        _wait_until_midnight(date_val)
+        rush_book(
+            from_station=from_id, to_station=to_id, date=date_val,
+            time_val=time_form, adult=adult, personal_id=pid,
+            phone=phone, email=email, seat_prefer=seat_code,
+            concurrent=concurrent, max_retry=10,
+        )
     else:
         _log(f"訂票: {from_station}→{to_station} {date_val} {time_val}")
         for attempt in range(1, 6):
@@ -1098,6 +1098,87 @@ def cmd_book(args):
     sys.exit(1)
 
 
+def _monitor_loop(
+    from_id, to_id, from_name, to_name, date, time_form,
+    time_range_display, adult, pid, phone, email, seat_code,
+    filter_range, interval_min=30, interval_max=90, line_token="",
+):
+    """監控退票核心迴圈（背景預熱 pipeline）"""
+    import threading
+
+    _log(f"監控模式啟動: {from_name}→{to_name} {date} {time_range_display}")
+    _log(f"間隔: {interval_min}-{interval_max} 秒 | 背景預熱已啟用")
+    _log("按 Ctrl+C 停止\n")
+
+    # 背景預熱：在等待期間就把下一個 session 準備好
+    next_session = [None]  # 用 list 方便 thread 寫入
+
+    def _bg_prewarm():
+        next_session[0] = _prewarm_session(0)
+
+    def _start_prewarm():
+        t = threading.Thread(target=_bg_prewarm, daemon=True)
+        t.start()
+        return t
+
+    # 第一次先預熱
+    warmup_thread = _start_prewarm()
+    attempt = 0
+
+    while True:
+        attempt += 1
+        try:
+            # 等背景預熱完成
+            warmup_thread.join(timeout=60)
+            pw = next_session[0]
+            next_session[0] = None
+
+            if pw and pw.ready:
+                # 用預熱好的 session 送出
+                result = _submit_prewarm(
+                    pw, from_id, to_id, date, time_form,
+                    adult, pid, phone, email, seat_code, filter_range,
+                )
+            else:
+                # 預熱失敗，fallback 到一般模式
+                err_msg = pw.error if pw else "預熱超時"
+                _log(f"#{attempt} 預熱失敗: {err_msg}，用一般模式...")
+                result = book_once(
+                    from_station=from_id, to_station=to_id, date=date,
+                    time_val=time_form, adult=adult, personal_id=pid,
+                    phone=phone, email=email, seat_prefer=seat_code,
+                    train_filter_range=filter_range,
+                )
+
+            if result.success:
+                _log(f"搶票成功! {result.detail}")
+                if line_token:
+                    _notify_line(line_token, f"\n高鐵搶票成功!\n{result.detail}")
+                _beep()
+                return
+
+            _log(f"#{attempt} {result.error}")
+
+            # 驗證碼錯誤不等待，直接重試
+            if "驗證碼" in result.error or "security code" in result.error.lower():
+                warmup_thread = _start_prewarm()
+                continue
+
+            # 隨機等待，同時背景預熱下一個
+            wait = random.uniform(interval_min, interval_max)
+            _log(f"等待 {wait:.0f} 秒（背景預熱中）...")
+            warmup_thread = _start_prewarm()  # 等待期間就開始預熱
+            time.sleep(wait)
+
+        except KeyboardInterrupt:
+            _log("已停止監控")
+            return
+        except Exception as e:
+            _log(f"未預期錯誤: {e}")
+            warmup_thread = _start_prewarm()
+            time.sleep(10)
+
+
 def cmd_monitor(args):
     """監控模式：持續掃描退票"""
     from_id = STATIONS.get(args.from_station)
@@ -1108,7 +1189,6 @@ def cmd_monitor(args):
 
     date = args.date.replace("-", "/")
 
-    # 解析時間範圍
     if args.time_range:
         parts = args.time_range.split("-")
         range_start = parts[0].strip()
@@ -1119,53 +1199,12 @@ def cmd_monitor(args):
         time_val = _time_form_value(args.time)
         filter_range = None
 
-    range_display = args.time_range or args.time
-    _log(f"監控模式啟動: {args.from_station}→{args.to_station} {date} {range_display}")
-    _log(f"間隔: {args.interval_min}-{args.interval_max} 秒")
-    _log("按 Ctrl+C 停止\n")
-
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            result = book_once(
-                from_station=from_id,
-                to_station=to_id,
-                date=date,
-                time_val=time_val,
-                adult=args.adult,
-                personal_id=args.id,
-                phone=args.phone,
-                email=args.email,
-                auto_captcha=not args.manual_captcha,
-                seat_prefer={"any": 0, "window": 1, "aisle": 2}.get(args.seat, 0),
-                train_filter_range=filter_range,
-            )
-
-            if result.success:
-                _log(f"搶票成功! {result.detail}")
-                if args.line_token:
-                    _notify_line(args.line_token, f"\n高鐵搶票成功!\n{result.detail}")
-                _beep()
-                return
-
-            _log(f"#{attempt} {result.error}")
-
-            # 驗證碼錯誤不等待，直接重試
-            if "驗證碼" in result.error or "security code" in result.error.lower():
-                continue
-
-            # 隨機等待
-            wait = random.uniform(args.interval_min, args.interval_max)
-            _log(f"等待 {wait:.0f} 秒...")
-            time.sleep(wait)
-
-        except KeyboardInterrupt:
-            _log("已停止監控")
-            return
-        except Exception as e:
-            _log(f"未預期錯誤: {e}")
-            time.sleep(10)
+    _monitor_loop(
+        from_id, to_id, args.from_station, args.to_station, date, time_val,
+        args.time_range or args.time, args.adult, args.id, args.phone,
+        args.email, {"any": 0, "window": 1, "aisle": 2}.get(args.seat, 0),
+        filter_range, args.interval_min, args.interval_max, args.line_token,
+    )
 
 
 def _wait_until_midnight(date_str: str):
