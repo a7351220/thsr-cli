@@ -576,6 +576,260 @@ class BookingResult:
         self.error = error
 
 
+class PrewarmedSession:
+    """預熱好的 session：已建立連線、解好驗證碼、準備好 payload"""
+    def __init__(self):
+        self.session = None
+        self.jsession = None
+        self.captcha = None
+        self.search_by = "1"
+        self.trip_type = "0"
+        self.ready = False
+        self.error = None
+
+
+def _prewarm_session(idx: int) -> PrewarmedSession:
+    """建立一個預熱好的 session"""
+    pw = PrewarmedSession()
+    try:
+        pw.session = _new_session()
+        r = pw.session.get(BOOKING_PAGE, timeout=30)
+        r.raise_for_status()
+
+        pw.jsession = pw.session.cookies.get("JSESSIONID")
+        if not pw.jsession:
+            pw.error = "無法取得 session"
+            return pw
+
+        soup = BeautifulSoup(r.text, "html.parser")
+
+        # 驗證碼
+        img_el = soup.select_one("#BookingS1Form_homeCaptcha_passCode")
+        if not img_el:
+            pw.error = "找不到驗證碼"
+            return pw
+        img_r = pw.session.get(f"{BASE_URL}{img_el.get('src')}", timeout=15)
+        pw.captcha = _solve_captcha(img_r.content)
+        if not pw.captcha:
+            pw.error = "驗證碼辨識失敗"
+            return pw
+
+        # 隱藏參數
+        for tag in soup.select("input[name='bookingMethod']"):
+            if tag.has_attr("checked"):
+                pw.search_by = tag.get("value")
+                break
+        trip_el = soup.select_one("#BookingS1Form_tripCon_typesoftrip")
+        if trip_el:
+            sel = trip_el.select_one("[selected='selected']")
+            if sel:
+                pw.trip_type = sel.get("value", "0")
+
+        pw.ready = True
+        _log(f"  Session #{idx+1} 就緒 (驗證碼: {pw.captcha})")
+
+    except Exception as e:
+        pw.error = str(e)
+    return pw
+
+
+def _submit_prewarm(
+    pw: PrewarmedSession, from_station: int, to_station: int,
+    date: str, time_val: str, adult: int, personal_id: str,
+    phone: str, email: str, seat_prefer: int = 0,
+    train_filter_range: tuple = None,
+) -> BookingResult:
+    """用預熱好的 session 直接送出訂票（跳過連線和驗證碼步驟）"""
+    if not pw.ready:
+        return BookingResult(False, error=f"Session 未就緒: {pw.error}")
+
+    # Step 1: 送出表單（已有 session + captcha）
+    payload = {
+        "selectStartStation": str(from_station),
+        "selectDestinationStation": str(to_station),
+        "bookingMethod": pw.search_by,
+        "tripCon:typesoftrip": pw.trip_type,
+        "toTimeInputField": date,
+        "toTimeTable": time_val,
+        "homeCaptcha:securityCode": pw.captcha,
+        "seatCon:seatRadioGroup": str(seat_prefer),
+        "BookingS1Form:hf:0": "",
+        "trainCon:trainRadioGroup": "0",
+        "ticketPanel:rows:0:ticketAmount": f"{adult}F",
+        "ticketPanel:rows:1:ticketAmount": "0H",
+        "ticketPanel:rows:2:ticketAmount": "0W",
+        "ticketPanel:rows:3:ticketAmount": "0E",
+        "ticketPanel:rows:4:ticketAmount": "0P",
+    }
+
+    try:
+        r = pw.session.post(
+            SUBMIT_FORM.format(pw.jsession),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            data=payload, timeout=30,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        return BookingResult(False, error=f"表單送出失敗: {e}")
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    err = _parse_errors(soup)
+    if err:
+        return BookingResult(False, error=err)
+
+    # Step 2: 選班次
+    trains = _parse_trains(soup)
+    if not trains:
+        return BookingResult(False, error="查無可用班次")
+
+    selected = None
+    if train_filter_range:
+        min_m, max_m = train_filter_range
+        for t in trains:
+            dep_m = _time_to_minutes(t["depart"])
+            if min_m <= dep_m <= max_m:
+                selected = t
+                break
+        if not selected:
+            available = ", ".join(f"{t['id']}({t['depart']})" for t in trains[:5])
+            return BookingResult(False, error=f"時間範圍內無班次 (可用: {available})")
+    else:
+        selected = trains[0]
+
+    _log(f"選擇班次: {selected['id']} {selected['depart']}→{selected['arrive']}")
+
+    try:
+        r = pw.session.post(
+            CONFIRM_TRAIN,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            data={"TrainQueryDataViewPanel:TrainGroup": selected["form_value"], "BookingS2Form:hf:0": ""},
+            timeout=30,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        return BookingResult(False, error=f"選擇班次失敗: {e}")
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    err = _parse_errors(soup)
+    if err:
+        return BookingResult(False, error=err)
+
+    # Step 3: 填個資確認
+    member_radio = "0"
+    el = soup.select_one("#memberSystemRadio3")
+    if el:
+        member_radio = el.get("value", "0")
+
+    try:
+        r = pw.session.post(
+            CONFIRM_TICKET,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            data={
+                "dummyId": personal_id, "dummyPhone": phone, "email": email,
+                "agree": "on", "idInputRadio": "0", "diffOver": "1",
+                "TicketMemberSystemInputPanel:TakerMemberSystemDataView:memberSystemRadioGroup": member_radio,
+                "BookingS3FormSP:hf:0": "", "isGoBackM": "", "backHome": "", "TgoError": "1",
+            },
+            timeout=30,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        return BookingResult(False, error=f"確認訂票失敗: {e}")
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    err = _parse_errors(soup)
+    if err:
+        return BookingResult(False, error=err)
+
+    pnr_el = soup.select_one("p.pnr-code span")
+    if not pnr_el:
+        return BookingResult(False, error="找不到取票代號")
+
+    pnr = pnr_el.get_text(strip=True)
+    price_el = soup.select_one("#setTrainTotalPriceValue")
+    price = price_el.get_text(strip=True) if price_el else "?"
+    detail = f"取票代號: {pnr} | 班次: {selected['id']} | {selected['depart']}→{selected['arrive']} | 金額: {price}"
+    return BookingResult(True, pnr=pnr, detail=detail)
+
+
+def rush_book(
+    from_station: int, to_station: int, date: str, time_val: str,
+    adult: int, personal_id: str, phone: str, email: str,
+    seat_prefer: int = 0, concurrent: int = 3, max_retry: int = 10,
+    line_token: str = "",
+):
+    """搶票模式：預熱多個 session，00:00 到了並發送出"""
+    import threading
+
+    _log(f"搶票模式：{concurrent} 個並發 session，最多重試 {max_retry} 輪")
+
+    success_result = None
+    lock = threading.Lock()
+
+    def _worker(pw, worker_id):
+        nonlocal success_result
+        with lock:
+            if success_result:
+                return
+        result = _submit_prewarm(
+            pw, from_station, to_station, date, time_val,
+            adult, personal_id, phone, email, seat_prefer,
+        )
+        with lock:
+            if result.success and not success_result:
+                success_result = result
+
+    for round_num in range(1, max_retry + 1):
+        if success_result:
+            break
+
+        _log(f"第 {round_num}/{max_retry} 輪：預熱 {concurrent} 個 session...")
+
+        # 並發預熱
+        sessions = []
+        warmup_threads = []
+        for i in range(concurrent):
+            sessions.append(None)
+            def _warmup(idx=i):
+                sessions[idx] = _prewarm_session(idx)
+            t = threading.Thread(target=_warmup)
+            warmup_threads.append(t)
+            t.start()
+        for t in warmup_threads:
+            t.join()
+
+        ready = [s for s in sessions if s and s.ready]
+        _log(f"就緒: {len(ready)}/{concurrent}")
+
+        if not ready:
+            _log("全部預熱失敗，重試...")
+            time.sleep(1)
+            continue
+
+        # 並發送出
+        _log("送出訂票!")
+        threads = []
+        for i, pw in enumerate(ready):
+            t = threading.Thread(target=_worker, args=(pw, i))
+            threads.append(t)
+            t.start()
+        for t in threads:
+            t.join()
+
+        if success_result:
+            _log(f"搶票成功! {success_result.detail}")
+            if line_token:
+                _notify_line(line_token, f"\n高鐵搶票成功!\n{success_result.detail}")
+            _beep()
+            return success_result
+
+        _log("本輪全部失敗，1 秒後下一輪...")
+        time.sleep(1)
+
+    _log("所有輪次都失敗了")
+    return None
+
+
 def book_once(
     from_station: int,
     to_station: int,
@@ -794,27 +1048,34 @@ def cmd_book(args):
 
     date = args.date.replace("-", "/")
     time_val = _time_form_value(args.time)
+    seat_code = {"any": 0, "window": 1, "aisle": 2}.get(args.seat, 0)
 
     _log(f"訂票: {args.from_station}→{args.to_station} {date} {args.time}")
 
-    # 如果指定了 --wait，等到 00:00 開搶
+    # --wait 模式：等到 00:00 + 並發搶票
     if args.wait:
+        concurrent = getattr(args, "concurrent", 3)
         _wait_until_midnight(date)
+        result = rush_book(
+            from_station=from_id, to_station=to_id, date=date,
+            time_val=time_val, adult=args.adult, personal_id=args.id,
+            phone=args.phone, email=args.email, seat_prefer=seat_code,
+            concurrent=concurrent, max_retry=args.retry,
+            line_token=args.line_token,
+        )
+        if not result:
+            sys.exit(1)
+        return
 
+    # 一般模式
     max_retry = args.retry
     for attempt in range(1, max_retry + 1):
         _log(f"第 {attempt}/{max_retry} 次嘗試...")
         result = book_once(
-            from_station=from_id,
-            to_station=to_id,
-            date=date,
-            time_val=time_val,
-            adult=args.adult,
-            personal_id=args.id,
-            phone=args.phone,
-            email=args.email,
-            auto_captcha=not args.manual_captcha,
-            seat_prefer={"any": 0, "window": 1, "aisle": 2}.get(args.seat, 0),
+            from_station=from_id, to_station=to_id, date=date,
+            time_val=time_val, adult=args.adult, personal_id=args.id,
+            phone=args.phone, email=args.email,
+            auto_captcha=not args.manual_captcha, seat_prefer=seat_code,
         )
 
         if result.success:
@@ -1019,7 +1280,8 @@ def main():
     _add_common_args(p_book)
     p_book.add_argument("--time", default="08:00", help="出發時間 HH:MM")
     p_book.add_argument("--wait", action="store_true", help="等到 00:00 開賣時間才搶")
-    p_book.add_argument("--retry", type=int, default=5, help="最大重試次數 (預設: 5)")
+    p_book.add_argument("--concurrent", type=int, default=3, help="--wait 模式並發 session 數 (預設: 3)")
+    p_book.add_argument("--retry", type=int, default=10, help="最大重試次數 (預設: 10)")
 
     # -- monitor --
     p_mon = sub.add_parser("monitor", help="監控退票模式")
