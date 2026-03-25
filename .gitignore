@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.thsr-cli.json
+*.egg-info/
+dist/
+build/
