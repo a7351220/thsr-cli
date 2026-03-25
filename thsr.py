@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.10,<3.13"
+# requires-python = ">=3.10"
 # dependencies = [
 #     "curl_cffi>=0.7.0",
 #     "beautifulsoup4>=4.12.0",
-#     "tensorflow>=2.17.0,<2.20",
+#     "onnxruntime>=1.16.0",
 #     "Pillow>=10.0.0",
 #     "numpy>=1.24.0",
 # ]
@@ -350,156 +350,74 @@ def _parse_errors(soup: BeautifulSoup) -> Optional[str]:
 # CAPTCHA
 # ---------------------------------------------------------------------------
 
-_thsr_model = None
+_onnx_session = None
 _ocr_fail_count = 0
 
-# 高鐵驗證碼字元集（只有 23 個）
 _CAPTCHA_CHARS = list("23456789CDFGHKMNPRTVWYZ")
+ONNX_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr", "thsr_captcha.onnx")
 
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr", "thsr_prediction_model_250827.keras")
 
-
-def _get_thsr_model():
-    """載入 THSR 專用 CNN+RNN OCR 模型"""
-    global _thsr_model
-    if _thsr_model is not None:
-        return _thsr_model
+def _get_onnx_session():
+    """載入 ONNX 驗證碼辨識模型"""
+    global _onnx_session
+    if _onnx_session is not None:
+        return _onnx_session
     try:
-        os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
-        import logging
-        logging.getLogger("tensorflow").setLevel(logging.ERROR)
-
-        import tensorflow as tf
-        import keras
-        from keras import ops, layers
-
-        # CTC Layer（模型載入需要）
-        def ctc_batch_cost(y_true, y_pred, input_length, label_length):
-            label_length = ops.cast(ops.squeeze(label_length, axis=-1), dtype="int32")
-            input_length = ops.cast(ops.squeeze(input_length, axis=-1), dtype="int32")
-            sparse_labels = ops.cast(_ctc_label_dense_to_sparse(y_true, label_length), dtype="int32")
-            y_pred = ops.log(ops.transpose(y_pred, axes=[1, 0, 2]) + keras.backend.epsilon())
-            return ops.expand_dims(
-                tf.compat.v1.nn.ctc_loss(inputs=y_pred, labels=sparse_labels, sequence_length=input_length), 1
-            )
-
-        def _ctc_label_dense_to_sparse(labels, label_lengths):
-            label_shape = ops.shape(labels)
-            num_batches_tns = ops.stack([label_shape[0]])
-            max_num_labels_tns = ops.stack([label_shape[1]])
-            def range_less_than(old_input, current_input):
-                return ops.expand_dims(ops.arange(ops.shape(old_input)[1]), 0) < tf.fill(max_num_labels_tns, current_input)
-            init = ops.cast(tf.fill([1, label_shape[1]], 0), dtype="bool")
-            dense_mask = tf.compat.v1.scan(range_less_than, label_lengths, initializer=init, parallel_iterations=1)
-            dense_mask = dense_mask[:, 0, :]
-            label_array = ops.reshape(ops.tile(ops.arange(0, label_shape[1]), num_batches_tns), label_shape)
-            label_ind = tf.compat.v1.boolean_mask(label_array, dense_mask)
-            batch_array = ops.transpose(ops.reshape(ops.tile(ops.arange(0, label_shape[0]), max_num_labels_tns), tf.reverse(label_shape, [0])))
-            batch_ind = tf.compat.v1.boolean_mask(batch_array, dense_mask)
-            indices = ops.transpose(ops.reshape(ops.concatenate([batch_ind, label_ind], axis=0), [2, -1]))
-            vals_sparse = tf.compat.v1.gather_nd(labels, indices)
-            return tf.SparseTensor(ops.cast(indices, dtype="int64"), vals_sparse, ops.cast(label_shape, dtype="int64"))
-
-        @keras.saving.register_keras_serializable()
-        class CTCLayer(keras.layers.Layer):
-            def __init__(self, name=None, **kwargs):
-                super().__init__(name=name, **kwargs)
-                self.loss_fn = ctc_batch_cost
-            def call(self, y_true, y_pred):
-                batch_len = ops.cast(ops.shape(y_true)[0], dtype="int64")
-                input_length = ops.cast(ops.shape(y_pred)[1], dtype="int64")
-                label_length = ops.cast(ops.shape(y_true)[1], dtype="int64")
-                input_length = input_length * ops.ones(shape=(batch_len, 1), dtype="int64")
-                label_length = label_length * ops.ones(shape=(batch_len, 1), dtype="int64")
-                loss = self.loss_fn(y_true, y_pred, input_length, label_length)
-                self.add_loss(loss)
-                return y_pred
-            def get_config(self):
-                return super().get_config()
-
-        model = keras.models.load_model(MODEL_PATH, custom_objects={
-            "CTCLayer": CTCLayer, "ctc_batch_cost": ctc_batch_cost,
-            "ctc_label_dense_to_sparse": _ctc_label_dense_to_sparse,
-        })
-        # 取 prediction model（去掉 CTC layer）
-        try:
-            pred_model = keras.models.Model(model.input[0], model.get_layer(name="dense2").output)
-        except Exception:
-            pred_model = model
-
-        # 字元對照
-        char_to_num = layers.StringLookup(vocabulary=_CAPTCHA_CHARS, mask_token=None)
-        num_to_char = layers.StringLookup(vocabulary=char_to_num.get_vocabulary(), mask_token=None, invert=True)
-
-        _thsr_model = (pred_model, num_to_char, tf)
-        return _thsr_model
+        import onnxruntime as ort
+        _onnx_session = ort.InferenceSession(ONNX_MODEL_PATH)
+        return _onnx_session
     except Exception as e:
         _log(f"模型載入失敗: {e}")
         return None
 
 
 def _preprocess_captcha_for_model(img_bytes: bytes) -> Optional[str]:
-    """用 THSR-Sniper 的前處理 + CNN 模型辨識驗證碼"""
+    """前處理 + ONNX 模型辨識驗證碼"""
     import io
-    import tempfile
+    import numpy as np
     from PIL import Image, ImageFilter, ImageEnhance
 
-    result = _get_thsr_model()
-    if result is None:
+    session = _get_onnx_session()
+    if session is None:
         return None
-    pred_model, num_to_char, tf = result
-
-    # 圖片前處理（對應 THSR-Sniper 的 image_processor balanced mode）
-    img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-
-    # Resize to 160x50 with padding
-    w, h = img.size
-    scale = min(160 / w, 50 / h)
-    new_w, new_h = int(w * scale), int(h * scale)
-    resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGB", (160, 50), (255, 255, 255))
-    canvas.paste(resized, ((160 - new_w) // 2, (50 - new_h) // 2))
-
-    # Denoise + contrast + sharpen (balanced mode)
-    denoised = canvas.filter(ImageFilter.MedianFilter(size=3))
-    contrast = ImageEnhance.Contrast(denoised).enhance(1.5)
-    bright = ImageEnhance.Brightness(contrast).enhance(1.1)
-    sharp = bright.filter(ImageFilter.UnsharpMask(radius=1, percent=120, threshold=5))
-
-    # 存成暫存 JPEG 給 TF 讀取
-    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
-        sharp.save(f, format="JPEG", quality=95)
-        tmp_path = f.name
 
     try:
-        # TF 前處理
-        img_tensor = tf.io.read_file(tmp_path)
-        img_tensor = tf.io.decode_jpeg(img_tensor, channels=1)
-        img_tensor = tf.image.convert_image_dtype(img_tensor, tf.float32)
-        img_tensor = tf.image.resize(img_tensor, [50, 160])
-        img_tensor = tf.transpose(img_tensor, perm=[1, 0, 2])
-        img_tensor = tf.expand_dims(img_tensor, axis=0)
+        # 前處理（balanced mode）
+        img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        w, h = img.size
+        scale = min(160 / w, 50 / h)
+        new_w, new_h = int(w * scale), int(h * scale)
+        resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (160, 50), (255, 255, 255))
+        canvas.paste(resized, ((160 - new_w) // 2, (50 - new_h) // 2))
 
-        # 預測
-        pred = pred_model.predict(img_tensor, verbose=0)
+        denoised = canvas.filter(ImageFilter.MedianFilter(size=3))
+        contrast = ImageEnhance.Contrast(denoised).enhance(1.5)
+        bright = ImageEnhance.Brightness(contrast).enhance(1.1)
+        sharp = bright.filter(ImageFilter.UnsharpMask(radius=1, percent=120, threshold=5))
 
-        # CTC decode
-        from keras import ops
-        import numpy as np
-        input_len = np.ones(pred.shape[0]) * pred.shape[1]
-        y_pred = ops.log(ops.transpose(pred, axes=[1, 0, 2]) + 1e-7)
-        input_length = tf.cast(input_len, dtype="int32")
-        decoded, _ = tf.nn.ctc_greedy_decoder(inputs=y_pred, sequence_length=input_length)
-        dense = tf.sparse.to_dense(decoded[0], default_value=-1)
-        text = tf.strings.reduce_join(num_to_char(dense[0, :4])).numpy().decode("utf-8")
-        text = text.replace("[UNK]", "")
+        # 轉成 numpy: 灰階 → float32 → resize → transpose
+        gray = np.array(sharp.convert("L"), dtype=np.float32) / 255.0  # (50, 160)
+        gray = gray[np.newaxis, :, :, np.newaxis]  # (1, 50, 160, 1)
+        img_np = gray.transpose(0, 2, 1, 3)  # (1, 160, 50, 1)
+
+        # ONNX 推論
+        inp_name = session.get_inputs()[0].name
+        pred = session.run(None, {inp_name: img_np})[0]  # (1, 40, 25)
+
+        # CTC greedy decode
+        best = np.argmax(pred[0], axis=-1)  # (40,)
+        result, prev = [], -1
+        for b in best:
+            if b != 0 and b != prev and b - 1 < len(_CAPTCHA_CHARS):
+                result.append(_CAPTCHA_CHARS[b - 1])
+            prev = b
+        text = "".join(result)
 
         if len(text) >= 4:
             return text
     except Exception as e:
         _log(f"模型辨識錯誤: {e}")
-    finally:
-        os.unlink(tmp_path)
     return None
 
 
