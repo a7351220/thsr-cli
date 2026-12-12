@@ -45,7 +45,7 @@ uv run thsr.py config clear
 ```bash
 uv run thsr.py book \
   --from 台北 --to 左營 \
-  --date 2026/04/23 --time 08:00 \
+  --date 2027/04/23 --time 08:00 \
   --adult 2
 ```
 
@@ -54,22 +54,22 @@ uv run thsr.py book \
 ```bash
 uv run thsr.py book \
   --from 台北 --to 左營 \
-  --date 2026/04/23 --time 08:00 \
+  --date 2027/04/23 --time 08:00 \
   --adult 2 --wait --concurrent 5
 ```
 
-開賣前自動預熱 5 個 session（各自解好驗證碼），00:00 一到同時送出。
+預設於搭車日前 28 天的台灣時間 00:00 開賣，提前 8 秒準備。特殊開賣日可用 `--target-time "2027/03/26 00:00:00"` 覆寫（自動啟用定時模式）。同一次搶票僅一個工作執行緒能送出最終確認。
 
 ### 監控退票
 
 ```bash
 uv run thsr.py monitor \
   --from 台北 --to 左營 \
-  --date 2026/04/23 --time-range 07:00-12:00 \
+  --date 2027/04/23 --time-range 07:00-12:00 \
   --adult 2
 ```
 
-每 30-90 秒掃一次，偵測到指定時段有票就自動搶。背景預熱下一個 session，無縫銜接。
+每 30-90 秒掃一次，偵測到指定時段有票就自動搶。下次查詢前才準備新連線，過期即丟棄。驗證碼失敗會退避 2–30 秒。
 
 ### 測試連線
 
@@ -83,10 +83,17 @@ uv run thsr.py test
 |---|---|
 | `--seat window/aisle` | 靠窗或走道 |
 | `--manual-captcha` | 手動輸入驗證碼 |
-| `--line-token TOKEN` | 搶到票推 Line Notify |
+| `--prewarm-seconds N` | 提前準備秒數（預設 8） |
+| `--webhook-url URL` | Discord（content）或 Slack／一般 Webhook（text） |
+| `--telegram-token TOKEN`、`--telegram-chat-id ID` | Telegram 通知（兩者皆需設定） |
+| `--line-token TOKEN` | 保留相容；LINE Notify 已於 2025-03-31 停用 |
 | `--concurrent N` | 搶票並發數（預設 3） |
 | `--retry N` | 最大重試次數 |
 | `--interval-min/max` | 監控掃描間隔秒數 |
+
+個資依序讀取命令列、環境變數（`THSR_ID`、`THSR_PHONE`、`THSR_EMAIL`）、設定檔。通知可用 `THSR_WEBHOOK_URL`、`THSR_TELEGRAM_TOKEN`、`THSR_TELEGRAM_CHAT_ID`；成功通知含取票代號。手動驗證碼需要互動終端。
+
+**若最終確認逾時或沒有明確取票代號，請先查詢訂位紀錄。** 程式會停止重試；監控模式此時正常退出，避免 Compose 自動重啟。通知失敗不影響訂票結果。
 
 ### Docker
 
@@ -95,12 +102,12 @@ uv run thsr.py test
 docker build -t thsr-cli .
 
 # 監控退票
-docker run --rm thsr-cli monitor \
-  --from 台北 --to 左營 --date 2026/04/23 --time-range 07:00-12:00 \
-  --adult 2 --id A123456789 --phone 0912345678 --email you@example.com
+docker run --rm --env-file .env thsr-cli monitor \
+  --from 台北 --to 左營 --date 2027/04/23 --time-range 07:00-12:00 \
+  --adult 2
 
 # docker-compose（先設定 .env）
-cp .env.example .env  # 填入個資
+cp .env.example .env  # 填入個資，並在 docker-compose.yml 更新搭車日期
 docker compose up -d monitor
 ```
 
@@ -179,7 +186,7 @@ Input (1, 160, 50, 1)  灰階圖片
 - **訓練資料**: ~2000 張真實高鐵驗證碼（來自 [THSR-Sniper](https://github.com/SeanChangX/THSR-Sniper)）
 - **原始格式**: TensorFlow/Keras `.keras`（需要 TensorFlow ~500MB）
 - **轉換**: 手動抽取權重 → 用 ONNX helper 重建圖 → 驗證輸出一致（max diff < 1e-7）
-- **推論格式**: ONNX Runtime（~20MB），啟動 ~1 秒
+- **推論格式**: ONNX Runtime（~20MB），首次使用時載入並暖機一次
 
 **圖片前處理 pipeline（balanced mode）：**
 
@@ -193,43 +200,16 @@ Input (1, 160, 50, 1)  灰階圖片
      → Transpose(W, H, C)        轉為模型輸入格式
 ```
 
-### 並發搶票機制（Rush Mode）
+### 離線驗證
 
-`--wait` 模式的時序：
+在已安裝 requirements.txt 的環境執行，不會連線至高鐵：
 
-```
-23:59:50  倒數計時中...
-          │
-23:59:55  開始並發預熱 N 個 session
-          ├─ Thread #1: GET 首頁 → 取 JSESSIONID → 下載驗證碼 → OCR
-          ├─ Thread #2: GET 首頁 → 取 JSESSIONID → 下載驗證碼 → OCR
-          └─ Thread #3: GET 首頁 → 取 JSESSIONID → 下載驗證碼 → OCR
-          所有 session 就緒（驗證碼已解好、表單已填好）
-          │
-00:00:00  同時送出所有 session 的訂票表單
-          ├─ #1 POST → 驗證碼錯 ✗
-          ├─ #2 POST → 成功 ✓ → 選班次 → 填個資 → 取票代號
-          └─ #3 POST → 驗證碼錯 ✗
-          任一成功即停止
-          │
-          若全部失敗 → 重新預熱 N 個 → 再送（最多 retry 輪）
+```bash
+python -m unittest discover -s tests -v
+python benchmarks/bench_local.py
 ```
 
-**單輪成功率估算**：假設 OCR 準確率 ~70%，3 並發的情況下至少一個正確的機率為 `1 - 0.3^3 = 97.3%`。
-
-### 監控退票 Pipeline
-
-一般做法是查完一輪等待後再建新 session，浪費了等待期間的時間。本工具在等待期間就開始背景預熱下一個 session：
-
-```
-正常做法：
-  查詢 ──→ 等 60s ──→ 建 session + OCR (5s) ──→ 查詢 ──→ ...
-                                  ▲ 浪費 5 秒
-
-Pipeline 做法：
-  查詢 ──→ 等 60s（同時背景預熱）──→ 直接送出 ──→ 等 60s ...
-                  └─ Thread: 建 session + OCR    ▲ 零浪費
-```
+基準使用四份約 40 KB 合成頁面與 160×50 JPEG，量測解析與暖機後 OCR 耗時，不代表實際訂票速度或辨識率。
 
 ### 高鐵訂票系統參數
 

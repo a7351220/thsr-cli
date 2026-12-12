@@ -27,7 +27,14 @@ import os
 import random
 import sys
 import time
-import uuid
+import html
+import re
+import threading
+import tempfile
+from contextlib import contextmanager
+from enum import Enum
+from queue import Queue
+from urllib.parse import urljoin, urlsplit
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -110,9 +117,15 @@ def _load_config() -> dict:
 
 
 def _save_config(cfg: dict):
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    os.chmod(CONFIG_PATH, 0o600)  # 只有自己能讀
+    with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(CONFIG_PATH), delete=False) as f:
+        try:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.close()
+            os.replace(f.name, CONFIG_PATH)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
 
 
 def cmd_config(args):
@@ -141,10 +154,11 @@ def cmd_config(args):
 
 def _show_config(cfg: dict):
     pid = cfg.get("id", "")
-    masked_id = pid[:3] + "****" + pid[-2:] if len(pid) > 5 else pid
-    print(f"  身分證: {masked_id}")
-    print(f"  手機:   {cfg.get('phone', '(未設定)')}")
-    print(f"  Email:  {cfg.get('email', '(未設定)')}")
+    phone = cfg.get("phone", "")
+    email = cfg.get("email", "")
+    for label, value, keep in (("身分證", pid, 2), ("手機", phone, 3), ("Email", email, 0)):
+        masked = "****" + (value[-keep:] if keep and len(value) > keep else "")
+        print(f"  {label}: {masked if value else '(未設定)'}")
 
 
 # ---------------------------------------------------------------------------
@@ -172,9 +186,9 @@ def _interactive_select(prompt: str, options: list, allow_custom: bool = False) 
         print("  輸入無效，請重新選擇")
 
 
-def _interactive_book_or_monitor(mode: str):
+def _interactive_book_or_monitor(mode: str, args):
     """互動模式：依序選擇出發站、到達站、日期、時間"""
-    cfg = _load_config()
+    cfg = vars(args)
 
     print(f"\n{'='*40}")
     print(f"  高鐵{'訂票' if mode == 'book' else '監控搶票'}")
@@ -226,7 +240,7 @@ def _interactive_book_or_monitor(mode: str):
 
     # 票數
     adult_str = input("\n成人票數 (預設 1): ").strip()
-    adult = int(adult_str) if adult_str.isdigit() else 1
+    adult = int(adult_str or "1") if not adult_str or adult_str.isdecimal() else 0
 
     # 座位
     seat_sel = _interactive_select("座位偏好：", ["不指定", "靠窗", "走道"])
@@ -238,7 +252,7 @@ def _interactive_book_or_monitor(mode: str):
     email = cfg.get("email", "")
     if pid:
         masked = pid[:3] + "****" + pid[-2:]
-        use = input(f"\n使用已儲存的個資？({masked} / {phone}) [Y/n]: ").strip()
+        use = input(f"\n使用已儲存的個資？({masked}) [Y/n]: ").strip()
         if use.lower() == "n":
             pid = input("身分證字號: ").strip()
             phone = input("手機號碼: ").strip()
@@ -282,46 +296,13 @@ def _interactive_book_or_monitor(mode: str):
         print("已取消")
         return
 
-    # 組裝參數執行
-    from_id = STATIONS[from_station]
-    to_id = STATIONS[to_station]
-    time_form = _time_form_value(time_val)
-    seat_code = {"any": 0, "window": 1, "aisle": 2}[seat]
-
-    if mode == "monitor":
-        filter_range = None
-        if time_range:
-            parts = time_range.split("-")
-            filter_range = (_time_to_minutes(parts[0]), _time_to_minutes(parts[1]))
-        _monitor_loop(
-            from_id, to_id, from_station, to_station, date_val, time_form,
-            time_range, adult, pid, phone, email, seat_code, filter_range,
-        )
-    elif wait_midnight:
-        _wait_until_midnight(date_val)
-        rush_book(
-            from_station=from_id, to_station=to_id, date=date_val,
-            time_val=time_form, adult=adult, personal_id=pid,
-            phone=phone, email=email, seat_prefer=seat_code,
-            concurrent=concurrent, max_retry=10,
-        )
-    else:
-        _log(f"訂票: {from_station}→{to_station} {date_val} {time_val}")
-        for attempt in range(1, 6):
-            _log(f"第 {attempt}/5 次嘗試...")
-            result = book_once(
-                from_station=from_id, to_station=to_id, date=date_val,
-                time_val=time_form, adult=adult, personal_id=pid,
-                phone=phone, email=email, seat_prefer=seat_code,
-            )
-            if result.success:
-                _log(f"訂票成功! {result.detail}")
-                _beep()
-                return
-            _log(f"失敗: {result.error}")
-            if attempt < 5:
-                time.sleep(random.uniform(1, 3))
-        _log("所有嘗試都失敗了")
+    args.command = mode
+    args.from_station, args.to_station = from_station, to_station
+    args.date, args.time, args.time_range = date_val, time_val, time_range
+    args.adult, args.seat = adult, seat
+    args.id, args.phone, args.email = pid, phone, email
+    args.wait, args.concurrent, args.retry = wait_midnight, concurrent, 10 if wait_midnight else 5
+    return _run(args)
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +322,18 @@ def _new_session() -> requests.Session:
     return s
 
 
+@contextmanager
+def _owned_session():
+    session = _new_session()
+    try:
+        yield session
+    finally:
+        try:
+            session.close()
+        except Exception:
+            _log("關閉連線失敗")
+
+
 def _parse_errors(soup: BeautifulSoup) -> Optional[str]:
     errs = [e.get_text(strip=True) for e in soup.select("span.feedbackPanelERROR")]
     return "\n".join(errs) if errs else None
@@ -351,7 +344,8 @@ def _parse_errors(soup: BeautifulSoup) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 _onnx_session = None
-_ocr_fail_count = 0
+_onnx_lock = threading.Lock()
+_input_name = None
 
 _CAPTCHA_CHARS = list("23456789CDFGHKMNPRTVWYZ")
 ONNX_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr", "thsr_captcha.onnx")
@@ -359,16 +353,20 @@ ONNX_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr"
 
 def _get_onnx_session():
     """載入 ONNX 驗證碼辨識模型"""
-    global _onnx_session
-    if _onnx_session is not None:
+    global _onnx_session, _input_name
+    with _onnx_lock:
+        if _onnx_session is None:
+            try:
+                import numpy as np
+                import onnxruntime as ort
+                session = ort.InferenceSession(ONNX_MODEL_PATH)
+                name = session.get_inputs()[0].name
+                session.run(None, {name: np.zeros((1, 160, 50, 1), dtype=np.float32)})
+                _input_name = name
+                _onnx_session = session
+            except Exception:
+                _log("模型載入失敗")
         return _onnx_session
-    try:
-        import onnxruntime as ort
-        _onnx_session = ort.InferenceSession(ONNX_MODEL_PATH)
-        return _onnx_session
-    except Exception as e:
-        _log(f"模型載入失敗: {e}")
-        return None
 
 
 def _preprocess_captcha_for_model(img_bytes: bytes) -> Optional[str]:
@@ -402,8 +400,7 @@ def _preprocess_captcha_for_model(img_bytes: bytes) -> Optional[str]:
         img_np = gray.transpose(0, 2, 1, 3)  # (1, 160, 50, 1)
 
         # ONNX 推論
-        inp_name = session.get_inputs()[0].name
-        pred = session.run(None, {inp_name: img_np})[0]  # (1, 40, 25)
+        pred = session.run(None, {_input_name: img_np})[0]  # (1, 40, 25)
 
         # CTC greedy decode
         best = np.argmax(pred[0], axis=-1)  # (40,)
@@ -414,336 +411,309 @@ def _preprocess_captcha_for_model(img_bytes: bytes) -> Optional[str]:
             prev = b
         text = "".join(result)
 
-        if len(text) >= 4:
+        if len(text) == 4 and all(c in _CAPTCHA_CHARS for c in text):
             return text
     except Exception as e:
         _log(f"模型辨識錯誤: {e}")
     return None
 
 
-def _solve_captcha(img_bytes: bytes, manual: bool = False) -> Optional[str]:
-    """辨識驗證碼：優先用 THSR 專用模型，失敗切手動"""
-    global _ocr_fail_count
+class _OCRRun:
+    def __init__(self):
+        self.failures = 0
+        self.lock = threading.Lock()
 
-    if not manual and _ocr_fail_count < 5:
-        result = _preprocess_captcha_for_model(img_bytes)
-        if result:
-            _ocr_fail_count = 0
-            return result
-        _ocr_fail_count += 1
-        _log(f"OCR 辨識失敗 (連續 {_ocr_fail_count} 次)")
-        if _ocr_fail_count >= 5:
-            _log("OCR 連續失敗太多次，切換為手動輸入")
-
-    if manual or _ocr_fail_count >= 5:
-        return _manual_captcha(img_bytes)
-
-    return None
+    def solve(self, data, manual=False):
+        if manual:
+            return _manual_captcha(data)
+        result = _preprocess_captcha_for_model(data)
+        with self.lock:
+            self.failures = 0 if result else self.failures + 1
+            fallback = self.failures >= 5
+        if fallback and sys.stdin and sys.stdin.isatty():
+            return _manual_captcha(data)
+        return result
 
 
-def _manual_captcha(img_bytes: bytes) -> Optional[str]:
-    """手動輸入驗證碼"""
-    import tempfile
-    path = os.path.join(tempfile.gettempdir(), "thsr_captcha.jpg")
-    with open(path, "wb") as f:
+_prompt_lock = threading.Lock()
+
+
+def _manual_captcha(img_bytes):
+    if not sys.stdin or not sys.stdin.isatty():
+        _log("手動輸入驗證碼需要互動終端")
+        return None
+    with _prompt_lock, tempfile.NamedTemporaryFile(suffix=".jpg") as f:
         f.write(img_bytes)
+        f.flush()
+        if sys.platform == "darwin":
+            import subprocess
+            try:
+                subprocess.Popen(["open", f.name], stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+        print(f"  驗證碼圖片: {f.name}")
+        try:
+            return input("  請輸入驗證碼：").strip()
+        except EOFError:
+            return None
+
+
+def _notify(msg, webhook_url="", telegram_token="", telegram_chat_id=""):
+    destinations = []
+    if webhook_url:
+        host = urlsplit(webhook_url).hostname or ""
+        key = "content" if host in ("discord.com", "discordapp.com") or host.endswith(".discord.com") else "text"
+        destinations.append((webhook_url, {key: msg}))
+    if telegram_token and telegram_chat_id:
+        destinations.append((f"https://api.telegram.org/bot{telegram_token}/sendMessage",
+                             {"chat_id": telegram_chat_id, "text": msg}))
+    for url, payload in destinations:
+        try:
+            requests.post(url, json=payload, timeout=5).raise_for_status()
+        except Exception:
+            _log("通知傳送失敗，請檢查通知設定")
+
+
+def _report(result, **notify):
+    _log(f"訂票成功! {result.detail}")
+    _beep()
     try:
-        import subprocess
-        subprocess.Popen(["open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _notify(f"高鐵訂票成功!\n{result.detail}", **notify)
     except Exception:
-        pass
-    print(f"  驗證碼圖片: {path}")
-    print(f"  請輸入驗證碼：", end=" ")
-    return input().strip()
+        _log("通知設定錯誤")
 
 
-# ---------------------------------------------------------------------------
-# Line Notify
-# ---------------------------------------------------------------------------
+def _line_warning():
+    _log("--line-token 已停用：LINE Notify 已於 2025-03-31 結束服務，請改用 Webhook 或 Telegram")
 
-def _notify_line(token: str, msg: str):
-    try:
-        requests.post(
-            "https://notify-api.line.me/api/notify",
-            headers={"Authorization": f"Bearer {token}"},
-            data={"message": msg},
-            timeout=10,
-        )
-    except Exception as e:
-        _log(f"Line 通知失敗: {e}")
-
-
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
 
 def _log(msg: str):
     now = datetime.now(TW_TZ).strftime("%m/%d %H:%M:%S")
-    print(f"[{now}] {msg}")
+    print(f"[{now}] {msg}", flush=True)
 
 
 # ---------------------------------------------------------------------------
 # Core booking flow
 # ---------------------------------------------------------------------------
 
+_INERT = re.compile(r"<(?:!--.*?-->|[sS](?i:cript\b[^>]*>.*?</script\s*>))", re.S)
+_ATTR = re.compile(r"""([:\w.-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
+_TRAIN = re.compile(_INERT.pattern + r"""|<label\b[^>]*\bclass\s*=\s*["']result-item["'][^>]*>\s*<input\b([^>]*)>""", re.S)
+_TRAIN_FIELDS = re.compile(
+    r'\s*type="radio"\s+querycode="([^"]*)"\s+querydeparture="([^"]*)"\s+'
+    r'queryarrival="([^"]*)"\s+queryestimatedtime="([^"]*)"\s+value="([^"]*)"\s*/?'
+)
+_SPAN = re.compile(r"<span\b[^>]*>([^<]*)</span\s*>")
+_OPTION = re.compile(r"<option\b([^>]*)>")
+
+
+def _attrs(tag):
+    pairs = _ATTR.findall(tag)
+    attrs = {k: a or b or c for k, a, b, c in pairs}
+    if len(pairs) != len(attrs):
+        raise ValueError
+    if "&" in tag:
+        return {k: html.unescape(v) for k, v in attrs.items()}
+    return attrs
+
+
+def _tag(page, marker, name, key="id"):
+    pos = page.index(marker)
+    start = page.rindex("<", 0, pos)
+    end = page.index(">", pos)
+    tag = page[start:end]
+    attrs = _attrs(tag[len(name)+1:])
+    if not tag.startswith("<" + name + " ") or attrs.get(key) != marker:
+        raise ValueError
+    return attrs, end + 1
+
+
+def _soup_page(page, stage):
+    soup = BeautifulSoup(page, "html.parser")
+    error = _parse_errors(soup)
+    if error:
+        return error, None
+    if stage == 1:
+        img = soup.select_one("#BookingS1Form_homeCaptcha_passCode")
+        method = soup.select_one("input[name=bookingMethod][checked]")
+        trip = soup.select_one("#BookingS1Form_tripCon_typesoftrip option[selected]")
+        if not img or not img.get("src"):
+            return "找不到驗證碼元素", None
+        return None, (img["src"], method.get("value", "1") if method else "1",
+                      trip.get("value", "0") if trip else "0")
+    if stage == 2:
+        return None, _parse_trains(soup)
+    if stage == 3:
+        radio = soup.select_one("#memberSystemRadio3")
+        if not radio and not soup.select_one("form[id^=BookingS3Form]"):
+            return "找不到確認表單", None
+        return None, radio.get("value", "0") if radio else "0"
+    codes = soup.select("p.pnr-code span")
+    price = soup.select_one("#setTrainTotalPriceValue")
+    return None, (codes[0].get_text(strip=True) if len(codes) == 1 else "",
+                  price.get_text(strip=True) if price else "?")
+
+
+def _page(page, stage):
+    """只走已知版型；其他交給 HTML parser。"""
+    try:
+        has_error = "feedbackPanelERROR" in page
+        if stage != 2 or has_error:
+            page = _INERT.sub("", page)
+        if has_error:
+            _, end = _tag(page, "feedbackPanelERROR", "span", "class")
+            msg, tail = page[end:].split("</span>", 1)
+            if "<" in msg or "feedbackPanelERROR" in tail or not msg.strip():
+                raise ValueError
+            return html.unescape(msg).strip(), None
+        if stage == 1:
+            img, _ = _tag(page, "BookingS1Form_homeCaptcha_passCode", "img")
+            method, _ = _tag(page, "bookingMethod", "input", "name")
+            _, start = _tag(page, "BookingS1Form_tripCon_typesoftrip", "select")
+            opts = page[start:page.index("</select>", start)]
+            selected = [a for a in map(_attrs, _OPTION.findall(opts)) if "selected" in a]
+            if "checked" not in method or len(selected) != 1 or not img["src"]:
+                raise ValueError
+            return None, (img["src"], method["value"], selected[0]["value"])
+        if stage == 2:
+            count = page.count("result-item")
+            if not count:
+                raise ValueError
+            rows = []
+            for tag in _TRAIN.findall(page):
+                if not tag:
+                    continue
+                fields = _TRAIN_FIELDS.fullmatch(tag) if "&" not in tag else None
+                if fields:
+                    rows.append(dict(zip(("id", "depart", "arrive", "travel_time", "form_value"), fields.groups())))
+                    continue
+                a = _attrs(tag)
+                rows.append({"id": a["querycode"], "depart": a["querydeparture"],
+                             "arrive": a["queryarrival"], "travel_time": a["queryestimatedtime"],
+                             "form_value": a["value"]})
+            if len(rows) != count:
+                raise ValueError
+            return None, rows
+        if stage == 3:
+            if page.count("memberSystemRadio3") != 1:
+                raise ValueError
+            tag, _ = _tag(page, "memberSystemRadio3", "input")
+            return None, tag["value"]
+        if page.count("pnr-code") != 1:
+            raise ValueError
+        _, start = _tag(page, "pnr-code", "p", "class")
+        match = _SPAN.fullmatch(page[start:page.index("</p>", start)].strip())
+        _, pos = _tag(page, "setTrainTotalPriceValue", "span")
+        price = page[pos:page.index("</span>", pos)]
+        if not match or "<" in price:
+            raise ValueError
+        return None, (html.unescape(match[1]).strip(), html.unescape(price).strip())
+    except (ValueError, KeyError):
+        return _soup_page(page, stage)
+
+
+class Outcome(str, Enum):
+    SUCCESS = "SUCCESS"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+
+
 class BookingResult:
-    def __init__(self, success: bool, pnr: str = "", detail: str = "", error: str = ""):
+    def __init__(self, success: bool, pnr: str = "", detail: str = "", error: str = "", *, unknown=False):
+        self.outcome = Outcome.UNKNOWN if unknown else Outcome.SUCCESS if success else Outcome.FAILED
         self.success = success
         self.pnr = pnr
         self.detail = detail
         self.error = error
 
 
-class PrewarmedSession:
-    """預熱好的 session：已建立連線、解好驗證碼、準備好 payload"""
-    def __init__(self):
-        self.session = None
-        self.jsession = None
-        self.captcha = None
-        self.search_by = "1"
-        self.trip_type = "0"
-        self.ready = False
-        self.error = None
+def _target(date, override=None):
+    if override:
+        try:
+            return datetime.strptime(override, "%Y/%m/%d %H:%M:%S").replace(tzinfo=TW_TZ)
+        except ValueError:
+            raise ValueError("開賣時間格式錯誤") from None
+    return datetime.strptime(date, "%Y/%m/%d").replace(tzinfo=TW_TZ) - timedelta(days=28)
 
 
-def _prewarm_session(idx: int) -> PrewarmedSession:
-    """建立一個預熱好的 session"""
-    pw = PrewarmedSession()
-    try:
-        pw.session = _new_session()
-        r = pw.session.get(BOOKING_PAGE, timeout=30)
-        r.raise_for_status()
-
-        pw.jsession = pw.session.cookies.get("JSESSIONID")
-        if not pw.jsession:
-            pw.error = "無法取得 session"
-            return pw
-
-        soup = BeautifulSoup(r.text, "html.parser")
-
-        # 驗證碼
-        img_el = soup.select_one("#BookingS1Form_homeCaptcha_passCode")
-        if not img_el:
-            pw.error = "找不到驗證碼"
-            return pw
-        img_r = pw.session.get(f"{BASE_URL}{img_el.get('src')}", timeout=15)
-        pw.captcha = _solve_captcha(img_r.content)
-        if not pw.captcha:
-            pw.error = "驗證碼辨識失敗"
-            return pw
-
-        # 隱藏參數
-        for tag in soup.select("input[name='bookingMethod']"):
-            if tag.has_attr("checked"):
-                pw.search_by = tag.get("value")
-                break
-        trip_el = soup.select_one("#BookingS1Form_tripCon_typesoftrip")
-        if trip_el:
-            sel = trip_el.select_one("[selected='selected']")
-            if sel:
-                pw.trip_type = sel.get("value", "0")
-
-        pw.ready = True
-        _log(f"  Session #{idx+1} 就緒 (驗證碼: {pw.captcha})")
-
-    except Exception as e:
-        pw.error = str(e)
-    return pw
-
-
-def _submit_prewarm(
-    pw: PrewarmedSession, from_station: int, to_station: int,
-    date: str, time_val: str, adult: int, personal_id: str,
-    phone: str, email: str, seat_prefer: int = 0,
-    train_filter_range: tuple = None,
-) -> BookingResult:
-    """用預熱好的 session 直接送出訂票（跳過連線和驗證碼步驟）"""
-    if not pw.ready:
-        return BookingResult(False, error=f"Session 未就緒: {pw.error}")
-
-    # Step 1: 送出表單（已有 session + captcha）
-    payload = {
-        "selectStartStation": str(from_station),
-        "selectDestinationStation": str(to_station),
-        "bookingMethod": pw.search_by,
-        "tripCon:typesoftrip": pw.trip_type,
-        "toTimeInputField": date,
-        "toTimeTable": time_val,
-        "homeCaptcha:securityCode": pw.captcha,
-        "seatCon:seatRadioGroup": str(seat_prefer),
-        "BookingS1Form:hf:0": "",
-        "trainCon:trainRadioGroup": "0",
-        "ticketPanel:rows:0:ticketAmount": f"{adult}F",
-        "ticketPanel:rows:1:ticketAmount": "0H",
-        "ticketPanel:rows:2:ticketAmount": "0W",
-        "ticketPanel:rows:3:ticketAmount": "0E",
-        "ticketPanel:rows:4:ticketAmount": "0P",
-    }
-
-    try:
-        r = pw.session.post(
-            SUBMIT_FORM.format(pw.jsession),
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data=payload, timeout=30,
-        )
-        r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"表單送出失敗: {e}")
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    err = _parse_errors(soup)
-    if err:
-        return BookingResult(False, error=err)
-
-    # Step 2: 選班次
-    trains = _parse_trains(soup)
-    if not trains:
-        return BookingResult(False, error="查無可用班次")
-
-    selected = None
-    if train_filter_range:
-        min_m, max_m = train_filter_range
-        for t in trains:
-            dep_m = _time_to_minutes(t["depart"])
-            if min_m <= dep_m <= max_m:
-                selected = t
-                break
-        if not selected:
-            available = ", ".join(f"{t['id']}({t['depart']})" for t in trains[:5])
-            return BookingResult(False, error=f"時間範圍內無班次 (可用: {available})")
-    else:
-        selected = trains[0]
-
-    _log(f"選擇班次: {selected['id']} {selected['depart']}→{selected['arrive']}")
-
-    try:
-        r = pw.session.post(
-            CONFIRM_TRAIN,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data={"TrainQueryDataViewPanel:TrainGroup": selected["form_value"], "BookingS2Form:hf:0": ""},
-            timeout=30,
-        )
-        r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"選擇班次失敗: {e}")
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    err = _parse_errors(soup)
-    if err:
-        return BookingResult(False, error=err)
-
-    # Step 3: 填個資確認
-    member_radio = "0"
-    el = soup.select_one("#memberSystemRadio3")
-    if el:
-        member_radio = el.get("value", "0")
-
-    try:
-        r = pw.session.post(
-            CONFIRM_TICKET,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data={
-                "dummyId": personal_id, "dummyPhone": phone, "email": email,
-                "agree": "on", "idInputRadio": "0", "diffOver": "1",
-                "TicketMemberSystemInputPanel:TakerMemberSystemDataView:memberSystemRadioGroup": member_radio,
-                "BookingS3FormSP:hf:0": "", "isGoBackM": "", "backHome": "", "TgoError": "1",
-            },
-            timeout=30,
-        )
-        r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"確認訂票失敗: {e}")
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    err = _parse_errors(soup)
-    if err:
-        return BookingResult(False, error=err)
-
-    pnr_el = soup.select_one("p.pnr-code span")
-    if not pnr_el:
-        return BookingResult(False, error="找不到取票代號")
-
-    pnr = pnr_el.get_text(strip=True)
-    price_el = soup.select_one("#setTrainTotalPriceValue")
-    price = price_el.get_text(strip=True) if price_el else "?"
-    detail = f"取票代號: {pnr} | 班次: {selected['id']} | {selected['depart']}→{selected['arrive']} | 金額: {price}"
-    return BookingResult(True, pnr=pnr, detail=detail)
+def _wait_until(deadline, clock):
+    while (left := deadline - clock.perf_counter()) > 0:
+        clock.sleep(min(30, left if left < 0.01 else left - 0.005))
 
 
 def rush_book(
     from_station: int, to_station: int, date: str, time_val: str,
     adult: int, personal_id: str, phone: str, email: str,
     seat_prefer: int = 0, concurrent: int = 3, max_retry: int = 10,
-    line_token: str = "",
+    line_token: str = "", *, target_time=None, prewarm_seconds=8, clock=time,
+    manual=False, webhook_url="", telegram_token="", telegram_chat_id="",
 ):
-    """搶票模式：預熱多個 session，00:00 到了並發送出"""
-    import threading
+    if line_token:
+        _line_warning()
+    if not manual:
+        _get_onnx_session()
+    deadline = clock.perf_counter()
+    if isinstance(target_time, str):
+        target_time = _target(date, target_time)
+    if target_time:
+        deadline += target_time.timestamp() - clock.time()
+        _log(f"開賣時間: {target_time:%Y/%m/%d %H:%M:%S}")
+        _wait_until(deadline - prewarm_seconds, clock)
 
-    _log(f"搶票模式：{concurrent} 個並發 session，最多重試 {max_retry} 輪")
-
-    success_result = None
+    gate = threading.Event()
+    claimed = threading.Event()
     lock = threading.Lock()
+    results = Queue()
+    ocr = _OCRRun()
 
-    def _worker(pw, worker_id):
-        nonlocal success_result
+    def claim():
         with lock:
-            if success_result:
-                return
-        result = _submit_prewarm(
-            pw, from_station, to_station, date, time_val,
-            adult, personal_id, phone, email, seat_prefer,
-        )
-        with lock:
-            if result.success and not success_result:
-                success_result = result
+            if claimed.is_set():
+                return False
+            claimed.set()
+            return True
 
-    for round_num in range(1, max_retry + 1):
-        if success_result:
+    def worker():
+        result = BookingResult(False, error="已取消")
+        try:
+            if not claimed.is_set():
+                result = book_once(from_station, to_station, date, time_val, adult,
+                                   personal_id, phone, email, not manual, seat_prefer,
+                                   ocr=ocr, gate=gate, claim=claim, cancelled=claimed)
+        except Exception:
+            result = BookingResult(False, error="工作執行失敗")
+        finally:
+            results.put(result)
+
+    count = 1 if manual else concurrent
+    for attempt in range(max_retry):
+        _log(f"第 {attempt+1}/{max_retry} 輪：預熱 {count} 個 session")
+        try:
+            for _ in range(count):
+                threading.Thread(target=worker).start()
+            _wait_until(deadline, clock)
+        except BaseException:
+            claimed.set()
+            raise
+        finally:
+            gate.set()
+        for _ in range(count):
+            try:
+                result = results.get()
+            except KeyboardInterrupt:
+                claimed.set()
+                raise
+            if result.success:
+                _report(result, webhook_url=webhook_url, telegram_token=telegram_token,
+                        telegram_chat_id=telegram_chat_id)
+                return result
+            if result.outcome == Outcome.UNKNOWN:
+                _log(result.error)
+                return result
+        if claimed.is_set():
             break
-
-        _log(f"第 {round_num}/{max_retry} 輪：預熱 {concurrent} 個 session...")
-
-        # 並發預熱
-        sessions = []
-        warmup_threads = []
-        for i in range(concurrent):
-            sessions.append(None)
-            def _warmup(idx=i):
-                sessions[idx] = _prewarm_session(idx)
-            t = threading.Thread(target=_warmup)
-            warmup_threads.append(t)
-            t.start()
-        for t in warmup_threads:
-            t.join()
-
-        ready = [s for s in sessions if s and s.ready]
-        _log(f"就緒: {len(ready)}/{concurrent}")
-
-        if not ready:
-            _log("全部預熱失敗，重試...")
-            time.sleep(1)
-            continue
-
-        # 並發送出
-        _log("送出訂票!")
-        threads = []
-        for i, pw in enumerate(ready):
-            t = threading.Thread(target=_worker, args=(pw, i))
-            threads.append(t)
-            t.start()
-        for t in threads:
-            t.join()
-
-        if success_result:
-            _log(f"搶票成功! {success_result.detail}")
-            if line_token:
-                _notify_line(line_token, f"\n高鐵搶票成功!\n{success_result.detail}")
-            _beep()
-            return success_result
-
-        _log("本輪全部失敗，1 秒後下一輪...")
-        time.sleep(1)
-
+        if attempt + 1 < max_retry:
+            clock.sleep(1)
     _log("所有輪次都失敗了")
     return None
 
@@ -760,56 +730,49 @@ def book_once(
     auto_captcha: bool = True,
     seat_prefer: int = 0,
     train_filter_range: tuple = None,  # (min_minutes, max_minutes) for monitor mode
+    *, ocr=None, gate=None, claim=None, cancelled=None, poll_at=None, clock=time, ttl=20,
 ) -> BookingResult:
-    """執行一次完整訂票流程，回傳結果"""
+    ocr = ocr or _OCRRun()
+    with _owned_session() as session:
+        def stopped():
+            return cancelled is not None and cancelled.is_set()
 
-    session = _new_session()
+        created = clock.perf_counter()
+        try:
+            r = session.get(BOOKING_PAGE, timeout=30)
+            r.raise_for_status()
+            jsession = session.cookies.get("JSESSIONID")
+            if not jsession:
+                return BookingResult(False, error="無法取得 session")
+            err, fields = _page(r.text, 1)
+            if err or stopped():
+                return BookingResult(False, error=err or "已取消")
+            src, search_by, trip_type = fields
+            img = session.get(BASE_URL + src, timeout=15)
+            img.raise_for_status()
+            if stopped():
+                return BookingResult(False, error="已取消")
+            captcha = ocr.solve(img.content, manual=not auto_captcha)
+            if not captcha:
+                return BookingResult(False, error="驗證碼辨識失敗")
+            if gate is not None:
+                gate.wait()
+            if poll_at is not None:
+                _wait_until(poll_at, clock)
+                if clock.perf_counter() - created > ttl:
+                    return BookingResult(False, error="預熱已過期")
+            if stopped():
+                return BookingResult(False, error="已取消")
+            return _transaction(session, jsession, search_by, trip_type, captcha,
+                                from_station, to_station, date, time_val, adult, personal_id,
+                                phone, email, seat_prefer, train_filter_range, stopped, claim)
+        except Exception:
+            return BookingResult(False, error="連線或頁面解析失敗")
 
-    # --- Step 1: 取得訂票頁面 + JSESSIONID ---
-    try:
-        r = session.get(BOOKING_PAGE, timeout=30)
-        r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"連線失敗: {e}")
 
-    jsession = session.cookies.get("JSESSIONID")
-    if not jsession:
-        return BookingResult(False, error="無法取得 session")
-
-    soup = BeautifulSoup(r.text, "html.parser")
-
-    # --- Step 2: 下載驗證碼 + 辨識 ---
-    img_el = soup.select_one("#BookingS1Form_homeCaptcha_passCode")
-    if not img_el:
-        return BookingResult(False, error="找不到驗證碼元素")
-    img_url = f"{BASE_URL}{img_el.get('src')}"
-
-    try:
-        img_r = session.get(img_url, timeout=15)
-        img_r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"驗證碼下載失敗: {e}")
-
-    captcha = _solve_captcha(img_r.content, manual=not auto_captcha)
-    if not captcha:
-        return BookingResult(False, error="驗證碼辨識失敗")
-    _log(f"驗證碼: {captcha}")
-
-    # 解析頁面隱藏參數
-    search_by = "1"
-    for tag in soup.select("input[name='bookingMethod']"):
-        if tag.has_attr("checked"):
-            search_by = tag.get("value")
-            break
-
-    trip_el = soup.select_one("#BookingS1Form_tripCon_typesoftrip")
-    trip_type = "0"
-    if trip_el:
-        sel = trip_el.select_one("[selected='selected']")
-        if sel:
-            trip_type = sel.get("value", "0")
-
-    # --- Step 3: 送出訂票表單 ---
+def _transaction(session, jsession, search_by, trip_type, captcha,
+                 from_station, to_station, date, time_val, adult, personal_id,
+                 phone, email, seat_prefer, train_filter_range, stopped, claim):
     payload = {
         "selectStartStation": str(from_station),
         "selectDestinationStation": str(to_station),
@@ -836,16 +799,14 @@ def book_once(
             timeout=30,
         )
         r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"表單送出失敗: {e}")
+    except Exception:
+        return BookingResult(False, error="表單送出失敗")
 
-    soup = BeautifulSoup(r.text, "html.parser")
-    err = _parse_errors(soup)
-    if err:
-        return BookingResult(False, error=err)
-
-    # --- Step 4: 選擇班次 ---
-    trains = _parse_trains(soup)
+    err, trains = _page(r.text, 2)
+    if err or stopped():
+        return BookingResult(False, error=err or "已取消")
+    if any(not all(t[k] for k in ("id", "depart", "arrive", "form_value")) for t in trains):
+        return BookingResult(False, error="班次資料不完整")
     if not trains:
         return BookingResult(False, error="查無可用班次")
 
@@ -878,20 +839,12 @@ def book_once(
             timeout=30,
         )
         r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"選擇班次失敗: {e}")
+    except Exception:
+        return BookingResult(False, error="選擇班次失敗")
 
-    soup = BeautifulSoup(r.text, "html.parser")
-    err = _parse_errors(soup)
-    if err:
-        return BookingResult(False, error=err)
-
-    # --- Step 5: 填個資 + 確認 ---
-    # 解析會員 radio
-    member_radio = "0"
-    el = soup.select_one("#memberSystemRadio3")
-    if el:
-        member_radio = el.get("value", "0")
+    err, member_radio = _page(r.text, 3)
+    if err or stopped():
+        return BookingResult(False, error=err or "已取消")
 
     confirm_payload = {
         "dummyId": personal_id,
@@ -907,33 +860,29 @@ def book_once(
         "TgoError": "1",
     }
 
+    if claim and not claim():
+        return BookingResult(False, error="已取消")
     try:
-        r = session.post(
-            CONFIRM_TICKET,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data=confirm_payload,
-            timeout=30,
-        )
+        r = session.post(CONFIRM_TICKET, data=confirm_payload, timeout=30, allow_redirects=False,
+                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+        if r.status_code in (301, 302, 303):
+            location = urljoin(CONFIRM_TICKET, r.headers["Location"])
+            if urlsplit(location)[:2] != urlsplit(BASE_URL)[:2]:
+                raise ValueError
+            r = session.get(location, timeout=30, allow_redirects=False)
         r.raise_for_status()
-    except Exception as e:
-        return BookingResult(False, error=f"確認訂票失敗: {e}")
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    err = _parse_errors(soup)
-    if err:
-        return BookingResult(False, error=err)
-
-    # --- 解析結果 ---
-    pnr_el = soup.select_one("p.pnr-code span")
-    if not pnr_el:
-        return BookingResult(False, error="訂票似乎失敗，找不到取票代號")
-
-    pnr = pnr_el.get_text(strip=True)
-    price_el = soup.select_one("#setTrainTotalPriceValue")
-    price = price_el.get_text(strip=True) if price_el else "?"
-
-    detail = f"取票代號: {pnr} | 班次: {selected['id']} | {selected['depart']}→{selected['arrive']} | 金額: {price}"
-    return BookingResult(True, pnr=pnr, detail=detail)
+        if not 200 <= r.status_code < 300:
+            raise ValueError
+        err, data = _page(r.text, 4)
+        if err and "pnr-code" not in r.text:
+            return BookingResult(False, error=err)
+        if not err and data[0] and not any(c.isspace() for c in data[0]):
+            pnr, price = data
+            detail = f"取票代號: {pnr} | 班次: {selected['id']} | {selected['depart']}→{selected['arrive']} | 金額: {price}"
+            return BookingResult(True, pnr=pnr, detail=detail)
+    except Exception:
+        pass
+    return BookingResult(False, error="訂票結果不明，請先查詢訂位紀錄，勿重複訂票", unknown=True)
 
 
 def _parse_trains(soup: BeautifulSoup) -> list:
@@ -956,246 +905,124 @@ def _parse_trains(soup: BeautifulSoup) -> list:
 # Modes
 # ---------------------------------------------------------------------------
 
-def cmd_book(args):
-    """立即訂票 / 定時搶票"""
-    from_id = STATIONS.get(args.from_station)
-    to_id = STATIONS.get(args.to_station)
-    if not from_id or not to_id:
-        print(f"站名錯誤。可用站名: {', '.join(STATIONS.keys())}")
-        sys.exit(1)
+def _validate(args):
+    if not args.id:
+        raise ValueError("需要身分證字號")
+    if args.from_station not in STATIONS or args.to_station not in STATIONS:
+        raise ValueError("站名錯誤")
+    if args.from_station == args.to_station:
+        raise ValueError("出發站與到達站不可相同")
+    args.date = args.date.replace("-", "/")
+    if not re.fullmatch(r"\d{4}/\d{2}/\d{2}", args.date):
+        raise ValueError("日期格式錯誤")
+    try:
+        datetime.strptime(args.date, "%Y/%m/%d")
+    except ValueError:
+        raise ValueError("日期無效") from None
+    if args.adult <= 0:
+        raise ValueError("成人票數須為正數")
+    times = args.time_range.split("-") if getattr(args, "time_range", None) else [args.time]
+    if len(times) != (2 if getattr(args, "time_range", None) else 1) or any(
+            not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", v.strip()) for v in times):
+        raise ValueError("時間格式錯誤")
+    if len(times) == 2 and times[0].strip() > times[1].strip():
+        raise ValueError("時間範圍錯誤")
+    if args.manual_captcha and (not sys.stdin or not sys.stdin.isatty()):
+        raise ValueError("手動輸入驗證碼需要互動終端")
+    if getattr(args, "interval_min", 1) <= 0 or getattr(args, "interval_max", 1) < getattr(args, "interval_min", 1):
+        raise ValueError("監控間隔錯誤")
+    if getattr(args, "concurrent", 1) < 1 or getattr(args, "retry", 1) < 1 or getattr(args, "prewarm_seconds", 0) < 0:
+        raise ValueError("並發數、重試次數或預熱秒數錯誤")
 
-    date = args.date.replace("-", "/")
-    time_val = _time_form_value(args.time)
-    seat_code = {"any": 0, "window": 1, "aisle": 2}.get(args.seat, 0)
 
-    _log(f"訂票: {args.from_station}→{args.to_station} {date} {args.time}")
-
-    # --wait 模式：等到 00:00 + 並發搶票
-    if args.wait:
-        concurrent = getattr(args, "concurrent", 3)
-        _wait_until_midnight(date)
-        result = rush_book(
-            from_station=from_id, to_station=to_id, date=date,
-            time_val=time_val, adult=args.adult, personal_id=args.id,
-            phone=args.phone, email=args.email, seat_prefer=seat_code,
-            concurrent=concurrent, max_retry=args.retry,
-            line_token=args.line_token,
-        )
-        if not result:
+def _run(args):
+    try:
+        _validate(args)
+        target = _target(args.date, args.target_time) if getattr(args, "target_time", None) or getattr(args, "wait", False) else None
+    except ValueError as exc:
+        sys.exit("錯誤: " + str(exc))
+    if args.line_token:
+        _line_warning()
+    notify = dict(webhook_url=args.webhook_url, telegram_token=args.telegram_token,
+                  telegram_chat_id=args.telegram_chat_id)
+    span = getattr(args, "time_range", None)
+    start = span.split("-")[0] if span else args.time
+    booking = dict(from_station=STATIONS[args.from_station], to_station=STATIONS[args.to_station],
+                   date=args.date, time_val=_time_form_value(start), adult=args.adult,
+                   personal_id=args.id, phone=args.phone, email=args.email,
+                   seat_prefer={"any": 0, "window": 1, "aisle": 2}[args.seat])
+    _log(f"{args.from_station}→{args.to_station} {args.date} {span or start}")
+    if args.command == "monitor":
+        if span:
+            booking["train_filter_range"] = tuple(map(_time_to_minutes, span.split("-")))
+        return _monitor_loop(booking, args.interval_min, args.interval_max, args.manual_captcha, notify)
+    if target:
+        result = rush_book(**booking, concurrent=args.concurrent, max_retry=args.retry,
+                           target_time=target, prewarm_seconds=args.prewarm_seconds,
+                           manual=args.manual_captcha, **notify)
+        if not result or not result.success:
             sys.exit(1)
         return
-
-    # 一般模式
-    max_retry = args.retry
-    for attempt in range(1, max_retry + 1):
-        _log(f"第 {attempt}/{max_retry} 次嘗試...")
-        result = book_once(
-            from_station=from_id, to_station=to_id, date=date,
-            time_val=time_val, adult=args.adult, personal_id=args.id,
-            phone=args.phone, email=args.email,
-            auto_captcha=not args.manual_captcha, seat_prefer=seat_code,
-        )
-
+    ocr = _OCRRun()
+    for attempt in range(args.retry):
+        result = book_once(**booking, auto_captcha=not args.manual_captcha, ocr=ocr)
         if result.success:
-            _log(f"訂票成功! {result.detail}")
-            if args.line_token:
-                _notify_line(args.line_token, f"\n高鐵訂票成功!\n{result.detail}")
-            _beep()
+            _report(result, **notify)
             return
-        else:
-            _log(f"失敗: {result.error}")
-            if "驗證碼" in result.error or "security code" in result.error.lower():
-                _log("驗證碼錯誤，立即重試...")
-                continue
-            if attempt < max_retry:
-                wait = random.uniform(1, 3)
-                _log(f"等待 {wait:.1f} 秒後重試...")
-                time.sleep(wait)
-
-    _log("所有嘗試都失敗了")
+        _log(result.error)
+        if result.outcome == Outcome.UNKNOWN:
+            break
+        if attempt + 1 < args.retry:
+            time.sleep(random.uniform(1, 3))
     sys.exit(1)
 
 
-def _monitor_loop(
-    from_id, to_id, from_name, to_name, date, time_form,
-    time_range_display, adult, pid, phone, email, seat_code,
-    filter_range, interval_min=30, interval_max=90, line_token="",
-):
-    """監控退票核心迴圈（背景預熱 pipeline）"""
-    import threading
-
-    _log(f"監控模式啟動: {from_name}→{to_name} {date} {time_range_display}")
-    _log(f"間隔: {interval_min}-{interval_max} 秒 | 背景預熱已啟用")
-    _log("按 Ctrl+C 停止\n")
-
-    # 背景預熱：在等待期間就把下一個 session 準備好
-    next_session = [None]  # 用 list 方便 thread 寫入
-
-    def _bg_prewarm():
-        next_session[0] = _prewarm_session(0)
-
-    def _start_prewarm():
-        t = threading.Thread(target=_bg_prewarm, daemon=True)
-        t.start()
-        return t
-
-    # 第一次先預熱
-    warmup_thread = _start_prewarm()
-    attempt = 0
-
-    while True:
-        attempt += 1
-        try:
-            # 等背景預熱完成
-            warmup_thread.join(timeout=60)
-            pw = next_session[0]
-            next_session[0] = None
-
-            if pw and pw.ready:
-                # 用預熱好的 session 送出
-                result = _submit_prewarm(
-                    pw, from_id, to_id, date, time_form,
-                    adult, pid, phone, email, seat_code, filter_range,
-                )
-            else:
-                # 預熱失敗，fallback 到一般模式
-                err_msg = pw.error if pw else "預熱超時"
-                _log(f"#{attempt} 預熱失敗: {err_msg}，用一般模式...")
-                result = book_once(
-                    from_station=from_id, to_station=to_id, date=date,
-                    time_val=time_form, adult=adult, personal_id=pid,
-                    phone=phone, email=email, seat_prefer=seat_code,
-                    train_filter_range=filter_range,
-                )
-
+def _monitor_loop(booking, interval_min=30, interval_max=90, manual=False, notify=None, clock=time):
+    # 一輪只持有一個 session，等待期間不跨執行緒交接。
+    ocr = _OCRRun()
+    poll = clock.perf_counter()
+    failures = 0
+    try:
+        while True:
+            _wait_until(poll - (0 if manual else 8), clock)
+            result = book_once(**booking, auto_captcha=not manual, ocr=ocr,
+                               poll_at=poll, clock=clock, ttl=20 if not manual else 120)
             if result.success:
-                _log(f"搶票成功! {result.detail}")
-                if line_token:
-                    _notify_line(line_token, f"\n高鐵搶票成功!\n{result.detail}")
-                _beep()
-                return
-
-            _log(f"#{attempt} {result.error}")
-
-            # 驗證碼錯誤不等待，直接重試
+                _report(result, **(notify or {}))
+                return result
+            _log(result.error)
+            if result.outcome == Outcome.UNKNOWN:
+                # Compose on-failure 不可重新送出結果不明的訂單。
+                return result
+            _wait_until(poll, clock)
             if "驗證碼" in result.error or "security code" in result.error.lower():
-                warmup_thread = _start_prewarm()
-                continue
-
-            # 隨機等待，同時背景預熱下一個
-            wait = random.uniform(interval_min, interval_max)
-            _log(f"等待 {wait:.0f} 秒（背景預熱中）...")
-            warmup_thread = _start_prewarm()  # 等待期間就開始預熱
-            time.sleep(wait)
-
-        except KeyboardInterrupt:
-            _log("已停止監控")
-            return
-        except Exception as e:
-            _log(f"未預期錯誤: {e}")
-            warmup_thread = _start_prewarm()
-            time.sleep(10)
-
-
-def cmd_monitor(args):
-    """監控模式：持續掃描退票"""
-    from_id = STATIONS.get(args.from_station)
-    to_id = STATIONS.get(args.to_station)
-    if not from_id or not to_id:
-        print(f"站名錯誤。可用站名: {', '.join(STATIONS.keys())}")
-        sys.exit(1)
-
-    date = args.date.replace("-", "/")
-
-    if args.time_range:
-        parts = args.time_range.split("-")
-        range_start = parts[0].strip()
-        range_end = parts[1].strip()
-        time_val = _time_form_value(range_start)
-        filter_range = (_time_to_minutes(range_start), _time_to_minutes(range_end))
-    else:
-        time_val = _time_form_value(args.time)
-        filter_range = None
-
-    _monitor_loop(
-        from_id, to_id, args.from_station, args.to_station, date, time_val,
-        args.time_range or args.time, args.adult, args.id, args.phone,
-        args.email, {"any": 0, "window": 1, "aisle": 2}.get(args.seat, 0),
-        filter_range, args.interval_min, args.interval_max, args.line_token,
-    )
-
-
-def _wait_until_midnight(date_str: str):
-    """等到開賣日的 00:00:00"""
-    # 開賣日 = 搭車日 - 29 天（含當天）
-    y, m, d = map(int, date_str.split("/"))
-    travel_date = datetime(y, m, d, tzinfo=TW_TZ)
-    sale_date = travel_date - timedelta(days=28)
-    target = sale_date.replace(hour=0, minute=0, second=0, microsecond=0)
-
-    now = datetime.now(TW_TZ)
-    if now >= target:
-        _log("已經過了開賣時間，直接開始訂票")
-        return
-
-    _log(f"開賣時間: {target.strftime('%Y/%m/%d %H:%M:%S')}")
-    while True:
-        now = datetime.now(TW_TZ)
-        diff = (target - now).total_seconds()
-        if diff <= 0:
-            break
-        if diff > 60:
-            _log(f"距離開賣還有 {int(diff//60)} 分 {int(diff%60)} 秒")
-            time.sleep(30)
-        elif diff > 5:
-            _log(f"距離開賣還有 {diff:.1f} 秒")
-            time.sleep(1)
-        else:
-            time.sleep(0.1)  # 最後幾秒高頻等待
-
-    _log("時間到! 開始搶票!")
+                failures = min(5, failures + 1)
+                delay = min(30, 2 ** failures)
+            else:
+                failures = 0
+                delay = random.uniform(interval_min, interval_max)
+            poll = clock.perf_counter() + delay
+            if delay <= 8:
+                _wait_until(poll, clock)
+    except KeyboardInterrupt:
+        _log("已停止監控")
 
 
 def cmd_test():
-    """測試連線"""
-    _log("測試連線到高鐵訂票系統...")
-    session = _new_session()
-
     try:
-        r = session.get(BOOKING_PAGE, timeout=30)
-        _log(f"HTTP {r.status_code}")
-    except Exception as e:
-        _log(f"連線失敗: {e}")
-        return
-
-    soup = BeautifulSoup(r.text, "html.parser")
-
-    # JSESSIONID
-    jsession = session.cookies.get("JSESSIONID")
-    _log(f"Session: {'OK' if jsession else 'FAIL'}")
-
-    # 驗證碼
-    img_el = soup.select_one("#BookingS1Form_homeCaptcha_passCode")
-    if img_el:
-        img_url = f"{BASE_URL}{img_el.get('src')}"
-        img_r = session.get(img_url, timeout=15)
-        _log(f"驗證碼下載: OK ({len(img_r.content)} bytes)")
-
-        # 測試 OCR（THSR 專用模型）
-        result = _preprocess_captcha_for_model(img_r.content)
-        if result:
-            _log(f"驗證碼 OCR: {result}")
-        else:
-            _log("模型辨識失敗，將使用手動輸入模式")
-    else:
-        _log("找不到驗證碼元素")
-
-    # 可訂日期
-    date_el = soup.select_one("#toTimeInputField")
-    if date_el:
-        _log(f"可訂日期: {date_el.get('date')} ~ {date_el.get('limit')}")
-
-    _log("連線測試完成!")
+        with _owned_session() as session:
+            r = session.get(BOOKING_PAGE, timeout=30)
+            r.raise_for_status()
+            err, fields = _page(r.text, 1)
+            if err or not session.cookies.get("JSESSIONID"):
+                sys.exit("連線測試失敗：找不到訂票表單或 session")
+            img = session.get(BASE_URL + fields[0], timeout=15)
+            img.raise_for_status()
+            if not _preprocess_captcha_for_model(img.content):
+                sys.exit("驗證碼辨識失敗")
+            _log("連線測試完成!")
+    except Exception:
+        sys.exit("連線測試失敗")
 
 
 def _beep():
@@ -1214,12 +1041,15 @@ def _add_common_args(p, require_personal=False):
     p.add_argument("--to", dest="to_station", help="到達站 (例: 左營)")
     p.add_argument("--date", help="搭車日期 (YYYY/MM/DD 或 YYYY-MM-DD)")
     p.add_argument("--adult", type=int, default=1, help="成人票數 (預設: 1)")
-    p.add_argument("--id", default=cfg.get("id", ""), help="身分證字號 (已儲存則自動帶入)")
-    p.add_argument("--phone", default=cfg.get("phone", ""), help="手機號碼")
-    p.add_argument("--email", default=cfg.get("email", ""), help="Email")
+    p.add_argument("--id", default=os.getenv("THSR_ID") or cfg.get("id", ""), help="身分證字號 (已儲存則自動帶入)")
+    p.add_argument("--phone", default=os.getenv("THSR_PHONE") or cfg.get("phone", ""), help="手機號碼")
+    p.add_argument("--email", default=os.getenv("THSR_EMAIL") or cfg.get("email", ""), help="Email")
     p.add_argument("--seat", choices=["any", "window", "aisle"], default="any", help="座位偏好")
     p.add_argument("--manual-captcha", action="store_true", help="手動輸入驗證碼")
-    p.add_argument("--line-token", default="", help="Line Notify token")
+    p.add_argument("--line-token", default="", help="LINE Notify 已停用")
+    p.add_argument("--webhook-url", default=os.getenv("THSR_WEBHOOK_URL", ""), help="通知 Webhook")
+    p.add_argument("--telegram-token", default=os.getenv("THSR_TELEGRAM_TOKEN", ""), help="Telegram 機器人權杖")
+    p.add_argument("--telegram-chat-id", default=os.getenv("THSR_TELEGRAM_CHAT_ID", ""), help="Telegram 聊天室 ID")
 
 
 def main():
@@ -1239,6 +1069,9 @@ def main():
     p_book.add_argument("--wait", action="store_true", help="等到 00:00 開賣時間才搶")
     p_book.add_argument("--concurrent", type=int, default=3, help="--wait 模式並發 session 數 (預設: 3)")
     p_book.add_argument("--retry", type=int, default=10, help="最大重試次數 (預設: 10)")
+
+    p_book.add_argument("--prewarm-seconds", type=int, default=8, help="提前預熱秒數（預設 8）")
+    p_book.add_argument("--target-time", help="指定開賣時間 YYYY/MM/DD HH:MM:SS（台灣時間）")
 
     # -- monitor --
     p_mon = sub.add_parser("monitor", help="監控退票模式")
@@ -1271,7 +1104,8 @@ def main():
     # 沒給指令或 go → 互動模式
     if args.command is None or args.command == "go":
         mode = _interactive_select("選擇模式：", ["訂票 (book)", "監控搶票 (monitor)"])
-        _interactive_book_or_monitor("monitor" if "monitor" in mode else "book")
+        command = "monitor" if "monitor" in mode else "book"
+        _interactive_book_or_monitor(command, parser.parse_args([command]))
         return
 
     if args.command == "config":
@@ -1289,24 +1123,15 @@ def main():
         cmd_test()
         return
 
-    if args.command == "book":
-        # 缺必要欄位時進互動
-        if not args.from_station or not args.to_station or not args.date:
-            _interactive_book_or_monitor("book")
-            return
-        if not args.id:
-            print("錯誤: 需要 --id 或先執行 config set")
-            sys.exit(1)
-        cmd_book(args)
-    elif args.command == "monitor":
-        if not args.from_station or not args.to_station or not args.date:
-            _interactive_book_or_monitor("monitor")
-            return
-        if not args.id:
-            print("錯誤: 需要 --id 或先執行 config set")
-            sys.exit(1)
-        cmd_monitor(args)
+    if not args.from_station or not args.to_station or not args.date:
+        if not sys.stdin or not sys.stdin.isatty():
+            parser.error("請指定 --from、--to 和 --date")
+        return _interactive_book_or_monitor(args.command, args)
+    _run(args)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except EOFError:
+        sys.exit("輸入已結束")

@@ -3,7 +3,7 @@ services:
   monitor:
     build: .
     container_name: thsr-monitor
-    restart: unless-stopped
+    restart: on-failure
     command:
       - monitor
       - --from
@@ -16,12 +16,6 @@ services:
       - "06:00-12:00"
       - --adult
       - "2"
-      - --id
-      - ${THSR_ID}
-      - --phone
-      - ${THSR_PHONE}
-      - --email
-      - ${THSR_EMAIL}
     env_file: .env
 
   # 搶開賣票 — 等到 00:00 並發搶票
@@ -46,10 +40,4 @@ services:
       - "5"
       - --retry
       - "15"
-      - --id
-      - ${THSR_ID}
-      - --phone
-      - ${THSR_PHONE}
-      - --email
-      - ${THSR_EMAIL}
     env_file: .env
