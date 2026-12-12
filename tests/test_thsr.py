@@ -608,20 +608,37 @@ class Polling(Offline):
 
     def test_peak_boundaries(self):
         self.assertEqual(self.interval("00:00"), (10, 20))
-        self.assertEqual(self.interval("00:29"), (10, 20))
-        self.assertEqual(self.interval("00:30"), (30, 90))
+        self.assertEqual(self.interval("01:30"), (10, 20))
+        self.assertEqual(self.interval("02:59"), (10, 20))
+        self.assertEqual(self.interval("03:00"), (30, 90))
         self.assertEqual(self.interval("23:59"), (30, 90))
 
+    def test_peak_custom_and_overnight_window(self):
+        self.assertEqual(self.interval("00:45", peak_window=(60, 180)), (30, 90))
+        self.assertEqual(self.interval("01:00", peak_window=(60, 180)), (10, 20))
+        self.assertEqual(self.interval("02:59", peak_window=(60, 180)), (10, 20))
+        self.assertEqual(self.interval("23:45", peak_window=(23 * 60 + 30, 150)), (10, 20))
+        self.assertEqual(self.interval("02:29", peak_window=(23 * 60 + 30, 150)), (10, 20))
+        self.assertEqual(self.interval("02:30", peak_window=(23 * 60 + 30, 150)), (30, 90))
+
     def test_peak_opt_out(self):
-        self.assertEqual(self.interval("00:15", peak_boost=False), (30, 90))
+        self.assertEqual(self.interval("01:15", peak_boost=False), (30, 90))
 
     def test_peak_minimum(self):
-        self.assertEqual(self.interval("00:01", interval_min=5, interval_max=15), (5, 15))
+        self.assertEqual(self.interval("01:01", interval_min=5, interval_max=15), (5, 15))
 
     def test_peak_cli(self):
         with patch.object(t, "_monitor_loop") as monitor:
-            self.cli("monitor", *CLI, "--no-peak-boost", "--peak-interval-min", "3", "--peak-interval-max", "7")
-            self.assertEqual(monitor.call_args.kwargs, dict(peak_boost=False, peak_interval_min=3, peak_interval_max=7))
+            self.cli("monitor", *CLI, "--no-peak-boost", "--peak-window", "01:00-03:00",
+                     "--peak-interval-min", "3", "--peak-interval-max", "7")
+            self.assertEqual(
+                monitor.call_args.kwargs,
+                dict(peak_boost=False, peak_interval_min=3, peak_interval_max=7, peak_window=(60, 180)),
+            )
+
+    def test_peak_window_invalid(self):
+        with self.assertRaises(SystemExit):
+            self.cli("monitor", *CLI, "--peak-window", "01:00-01:00")
 
     def test_rotation(self):
         booking = dict(train_filter_range=(360, 720), time_val="600A")

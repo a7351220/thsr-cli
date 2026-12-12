@@ -99,7 +99,8 @@ uv run thsr.py test
 | `--seat window/aisle` | 靠窗或走道 |
 | `--no-sync-clock` | 定時訂票停用 HTTP Date 校時；校時失敗也使用本機時間 |
 | `--min-captcha-confidence` | 預設 0.5，低於門檻最多換 2 張，仍不足則該次不送出。設 0 停用 |
-| `--peak-interval-min`、`--peak-interval-max` | 午夜監控間隔秒數；`--no-peak-boost` 停用 |
+| `--peak-window` | 退票高峰加速時段（預設 `00:00-03:00`，支援跨午夜） |
+| `--peak-interval-min`、`--peak-interval-max` | 尖峰監控間隔秒數（預設 10–20 秒）；`--no-peak-boost` 停用 |
 | `--no-desktop-notify` | 停用 macOS 訂票成功通知 |
 | `-v`、`--verbose` | book、monitor、test 顯示 HTTP 狀態、耗時、辨識信心與連線資訊 |
 | `--impersonate` | curl_cffi 設定，依序採用命令列、`THSR_IMPERSONATE`、`chrome` |

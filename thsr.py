@@ -1098,6 +1098,8 @@ def _validate(args):
         raise ValueError("驗證碼信心門檻須介於 0 和 1")
     if args.command == "monitor" and not 0 < args.peak_interval_min <= args.peak_interval_max:
         raise ValueError("尖峰監控間隔錯誤")
+    if args.command == "monitor":
+        _parse_peak_window(args.peak_window)
     times = args.time_range.split("-") if getattr(args, "time_range", None) else [args.time]
     if len(times) != (2 if getattr(args, "time_range", None) else 1) or any(
             not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", v.strip()) for v in times):
@@ -1137,7 +1139,8 @@ def _run(args):
     if args.command == "monitor":
         return _monitor_loop(booking, args.interval_min, args.interval_max, args.manual_captcha, notify,
                              peak_interval_min=args.peak_interval_min, peak_interval_max=args.peak_interval_max,
-                             peak_boost=not args.no_peak_boost)
+                             peak_boost=not args.no_peak_boost,
+                             peak_window=_parse_peak_window(args.peak_window))
     if target:
         result = rush_book(**booking, concurrent=args.concurrent, max_retry=args.retry,
                            target_time=target, prewarm_seconds=args.prewarm_seconds,
@@ -1165,8 +1168,23 @@ def _slots(span):
     return list(dict.fromkeys(_time_form_value(f"{m//60:02}:{m%60:02}") for m in minutes))
 
 
+def _parse_peak_window(spec: str) -> tuple[int, int]:
+    parts = spec.split("-") if spec else []
+    if len(parts) != 2 or any(not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", p.strip()) for p in parts):
+        raise ValueError("尖峰時段格式錯誤，應為 HH:MM-HH:MM")
+    start, end = _time_to_minutes(parts[0].strip()), _time_to_minutes(parts[1].strip())
+    if start == end:
+        raise ValueError("尖峰時段起迄不可相同")
+    return start, end
+
+
+def _in_peak_window(now_minutes: int, window: tuple[int, int]) -> bool:
+    start, end = window
+    return start <= now_minutes < end if start < end else (now_minutes >= start or now_minutes < end)
+
+
 def _monitor_loop(booking, interval_min=30, interval_max=90, manual=False, notify=None, clock=time,
-                  *, peak_interval_min=10, peak_interval_max=20, peak_boost=True):
+                  *, peak_interval_min=10, peak_interval_max=20, peak_boost=True, peak_window=(0, 180)):
     # 一輪只持有一個 session，等待期間不跨執行緒交接。
     ocr = _OCRRun()
     booking = booking.copy()
@@ -1195,7 +1213,8 @@ def _monitor_loop(booking, interval_min=30, interval_max=90, manual=False, notif
             else:
                 failures = 0
                 now = datetime.fromtimestamp(clock.time(), TW_TZ)
-                if peak_boost and now.hour == 0 and now.minute < 30:
+                now_minutes = now.hour * 60 + now.minute
+                if peak_boost and _in_peak_window(now_minutes, peak_window):
                     delay = random.uniform(min(interval_min, peak_interval_min), min(interval_max, peak_interval_max))
                 else:
                     delay = random.uniform(interval_min, interval_max)
@@ -1294,9 +1313,10 @@ def main():
     p_mon = sub.add_parser("monitor", help="監控退票模式")
     _add_common_args(p_mon)
     p_mon.add_argument("--time", default="08:00", help="出發時間 HH:MM")
+    p_mon.add_argument("--peak-window", default="00:00-03:00", help="尖峰加速時段 HH:MM-HH:MM（預設 00:00-03:00，支援跨午夜）")
     p_mon.add_argument("--peak-interval-min", type=int, default=10, help="尖峰最短間隔秒數")
     p_mon.add_argument("--peak-interval-max", type=int, default=20, help="尖峰最長間隔秒數")
-    p_mon.add_argument("--no-peak-boost", action="store_true", help="停用午夜加速")
+    p_mon.add_argument("--no-peak-boost", action="store_true", help="停用尖峰加速")
     p_mon.add_argument("--interval-min", type=int, default=30, help="最短查詢間隔秒數 (預設: 30)")
     p_mon.add_argument("--interval-max", type=int, default=90, help="最長查詢間隔秒數 (預設: 90)")
 
