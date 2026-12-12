@@ -67,11 +67,13 @@ class Offline(unittest.TestCase):
         self.enter(redirect_stdout(self.out))
         self.enter(patch.dict(os.environ, {}, clear=True))
         self.enter(patch.object(t, "CONFIG_PATH", str(Path(self.enter(tempfile.TemporaryDirectory())) / "cfg")))
+        self.enter(patch.object(t, "HISTORY_PATH", t.CONFIG_PATH + ".history"))
+        self.desktop = self.enter(patch("subprocess.run"))
         self.enter(patch.object(t.requests, "Session", side_effect=AssertionError("offline")))
         self.post = self.enter(patch.object(t.requests, "post"))
         self.session = Session()
         self.new = self.enter(patch.object(t, "_new_session", return_value=self.session))
-        self.solve = self.enter(patch.object(t, "_preprocess_captcha_for_model", return_value="2345"))
+        self.solve = self.enter(patch.object(t, "_preprocess_captcha_with_confidence", return_value=("2345", 0.9)))
         self.enter(patch.object(t, "_get_onnx_session"))
 
     def enter(self, cm):
@@ -255,7 +257,7 @@ class Rush(Offline):
             raise TimeoutError
         slow.get = block
         self.new.side_effect = [slow, self.session]
-        self.solve.side_effect = lambda data: started.wait(1) and "2345"
+        self.solve.side_effect = lambda data: started.wait(1) and ("2345", 0.9)
         try:
             self.assertTrue(t.rush_book(*ARGS, concurrent=2, max_retry=1).success)
             self.assertFalse(slow.closed.is_set())
@@ -280,7 +282,7 @@ class Rush(Offline):
         def solve(data):
             events.append(clock.now)
             ready.set()
-            return "2345"
+            return "2345", 0.9
         self.solve.side_effect = solve
         def sleep(seconds):
             if clock.now >= 12:
@@ -324,7 +326,7 @@ class OCR(unittest.TestCase):
 
     def test_headless(self):
         with patch.object(sys, "stdin", io.StringIO()), patch("builtins.input") as prompt, \
-                patch.object(t, "_preprocess_captcha_for_model", return_value=None), redirect_stdout(io.StringIO()):
+                patch.object(t, "_preprocess_captcha_with_confidence", return_value=(None, 0.0)), redirect_stdout(io.StringIO()):
             run = t._OCRRun()
             for _ in range(6):
                 self.assertIsNone(run.solve(b""))
@@ -491,3 +493,246 @@ class CLIConfig(Offline):
         self.assertNotIn("--email", compose)
         self.assertIn(".env", (ROOT / ".dockerignore").read_text().splitlines())
         self.assertIn('ENTRYPOINT ["python", "thsr.py"]', (ROOT / "Dockerfile").read_text())
+
+
+class ClockSync(Offline):
+    def test_midpoint(self):
+        clock = Clock()
+        def head(*args, **kwargs):
+            clock.now += 2
+            return SimpleNamespace(headers={"Date": "Thu, 01 Jan 1970 00:00:05 GMT"})
+        probe = Mock(head=head)
+        self.assertEqual(t._server_offset(probe, clock), 4)
+        probe.get.assert_not_called()
+
+    def test_fallback_get(self):
+        probe = Mock()
+        probe.head.return_value.headers = {}
+        probe.get.return_value.headers = {"Date": "Thu, 01 Jan 1970 00:00:07 GMT"}
+        self.assertEqual(t._server_offset(probe, Clock()), 7)
+        probe.get.assert_called_once()
+
+    def test_bad_clock(self):
+        probe = Mock()
+        for date in ("invalid", None):
+            probe.head.return_value.headers = {"Date": date}
+            probe.get.return_value.headers = {}
+            self.assertEqual(t._server_offset(probe, Clock()), 0)
+        probe.head.side_effect = TimeoutError
+        self.assertEqual(t._server_offset(probe, Clock()), 0)
+
+    def test_target_shift(self):
+        clock, probe = Clock(), Mock()
+        probe.head.return_value.headers = {"Date": "Thu, 01 Jan 1970 00:00:02 GMT"}
+        target = t.datetime.fromtimestamp(20, t.TW_TZ)
+        t.rush_book(*ARGS, concurrent=1, clock=clock, target_time=target, sync_session=probe, verbose=True)
+        self.assertEqual(clock.now, 18)
+        self.assertIn("+2.000", self.out.getvalue())
+
+    def test_skip_sync(self):
+        with patch.object(t, "_server_offset") as sync:
+            self.cli("book", *CLI, "--wait", "--target-time", "2000/01/01 00:00:00",
+                     "--concurrent", "1", "--no-sync-clock")
+            sync.assert_not_called()
+
+    def test_probe_closed(self):
+        probe = Session()
+        probe.head = Mock(side_effect=TimeoutError)
+        self.new.side_effect = [probe, self.session]
+        self.cli("book", *CLI, "--target-time", "2000/01/01 00:00:00", "--concurrent", "1")
+        self.assertTrue(probe.closed.is_set())
+        self.assertTrue(self.session.closed.is_set())
+
+
+class Confidence(Offline):
+    def test_refresh_all_fields(self):
+        self.solve.side_effect = [("2345", .2), ("3456", .3), ("4567", .5)]
+        pages_seen = []
+        def get(url, **kw):
+            if url == t.BOOKING_PAGE:
+                i = len(pages_seen) + 1
+                self.session.cookies["JSESSIONID"] = f"session{i}"
+                return self.session.response(S1.replace('value="1" checked', f'value="{i}" checked')
+                                             .replace('value="0" selected', f'value="{i}" selected')
+                                             .replace('/captcha', f'/captcha{i}'))
+            pages_seen.append(url)
+            return self.session.response("")
+        self.session.get = get
+        self.assertTrue(t.book_once(*ARGS).success)
+        url, form = self.session.posts[0]
+        self.assertIn("session3", url)
+        self.assertEqual((form["bookingMethod"], form["tripCon:typesoftrip"], form["homeCaptcha:securityCode"]),
+                         ("3", "3", "4567"))
+        self.assertEqual(pages_seen, [t.BASE_URL + f"/IMINT/captcha{i}" for i in (1, 2, 3)])
+        self.new.assert_called_once()
+
+    def test_reject_all(self):
+        self.solve.return_value = ("2345", .49)
+        self.assertFalse(t.book_once(*ARGS).success)
+        self.assertEqual(self.solve.call_count, 3)
+        self.assertFalse(self.session.posts)
+        self.assertTrue(self.session.closed.is_set())
+
+    def test_gate_disabled(self):
+        self.solve.return_value = ("2345", 0)
+        self.cli("book", *CLI, "--min-captcha-confidence", "0")
+        self.solve.assert_called_once()
+
+    def test_invalid_threshold(self):
+        for value in ("nan", "1.1", "-0.1"):
+            with self.assertRaises(SystemExit):
+                self.cli("book", *CLI, "--min-captcha-confidence", value)
+        self.new.assert_not_called()
+
+
+class ConfidenceMath(unittest.TestCase):
+    def test_min_of_run_maxima(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (160, 50)).save(buf, "JPEG")
+        pred = np.zeros((1, 8, 25))
+        pred[0, range(8), [1, 1, 0, 1, 2, 2, 3, 24]] = [.1, .9, .01, .8, .4, .7, .95, .1]
+        with patch.object(t, "_get_onnx_session") as model:
+            model.return_value.run.return_value = [pred]
+            self.assertEqual(t._preprocess_captcha_with_confidence(buf.getvalue()), ("2234", .7))
+            self.assertEqual(t._preprocess_captcha_for_model(buf.getvalue()), "2234")
+
+
+class Polling(Offline):
+    def interval(self, hhmm, **opts):
+        clock = Clock()
+        clock.now = t.datetime.strptime("2030-01-01 " + hhmm, "%Y-%m-%d %H:%M").replace(tzinfo=t.TW_TZ).timestamp()
+        with patch.object(t, "book_once", side_effect=[t.BookingResult(False), t.BookingResult(True)]), \
+                patch.object(t.random, "uniform", return_value=12) as delay:
+            t._monitor_loop({}, clock=clock, **opts)
+            return delay.call_args.args
+
+    def test_peak_boundaries(self):
+        self.assertEqual(self.interval("00:00"), (10, 20))
+        self.assertEqual(self.interval("00:29"), (10, 20))
+        self.assertEqual(self.interval("00:30"), (30, 90))
+        self.assertEqual(self.interval("23:59"), (30, 90))
+
+    def test_peak_opt_out(self):
+        self.assertEqual(self.interval("00:15", peak_boost=False), (30, 90))
+
+    def test_peak_minimum(self):
+        self.assertEqual(self.interval("00:01", interval_min=5, interval_max=15), (5, 15))
+
+    def test_peak_cli(self):
+        with patch.object(t, "_monitor_loop") as monitor:
+            self.cli("monitor", *CLI, "--no-peak-boost", "--peak-interval-min", "3", "--peak-interval-max", "7")
+            self.assertEqual(monitor.call_args.kwargs, dict(peak_boost=False, peak_interval_min=3, peak_interval_max=7))
+
+    def test_rotation(self):
+        booking = dict(train_filter_range=(360, 720), time_val="600A")
+        with patch.object(t, "book_once", side_effect=[t.BookingResult(False)]*4+[t.BookingResult(True)]) as fn:
+            t._monitor_loop(booking, clock=Clock())
+        self.assertEqual([c.kwargs["time_val"] for c in fn.call_args_list], ["600A","800A","1000A","1200N","600A"])
+        self.assertTrue(all(c.kwargs["train_filter_range"] == (360,720) for c in fn.call_args_list))
+
+    def test_slots(self):
+        self.assertEqual(t._slots((360,480)), ["600A"])
+        self.assertEqual(t._slots((360,481)), ["600A","800A"])
+        self.assertEqual(t._slots((1,241)), ["1201A","1230A","600A"])
+
+
+class BookingOptions(Offline):
+    def test_ticket_payload(self):
+        self.cli("book", *CLI, "--adult", "0", "--child", "1", "--disabled", "2",
+                 "--senior", "3", "--student", "4", "--cabin", "business")
+        form = self.session.posts[0][1]
+        self.assertEqual(form["trainCon:trainRadioGroup"], "1")
+        self.assertEqual([form[f"ticketPanel:rows:{i}:ticketAmount"] for i in range(5)],
+                         ["0F","1H","2W","3E","4P"])
+
+    def test_invalid_options(self):
+        for flags in [["--child", "-1"], ["--adult", "11"], ["--student", "10"], ["--train-no", "12,x"],
+                      ["--train-no", "12,"]]:
+            with self.assertRaises(SystemExit):
+                self.cli("book", *CLI, *flags)
+        self.new.assert_not_called()
+
+    def test_direct_filter(self):
+        self.cli("book", *CLI, "--train-no", "600,603", "--time-range", "08:05-08:15")
+        self.assertIn("T3", self.session.posts[1][1].values())
+
+    def test_rush_filter(self):
+        self.cli("book", *CLI, "--train-no", "600,603", "--time-range", "08:05-08:15",
+                 "--target-time", "2000/01/01 00:00:00", "--no-sync-clock", "--concurrent", "1")
+        self.assertIn("T3", self.session.posts[1][1].values())
+
+    def test_monitor_filter(self):
+        self.cli("monitor", *CLI, "--train-no", "0602")
+        self.assertIn("T2", self.session.posts[1][1].values())
+
+    def test_no_match(self):
+        self.assertFalse(t.book_once(*ARGS, train_no="600", train_filter_range=(481, 720)).success)
+        self.assertEqual(len(self.session.posts), 1)
+
+    def test_profile(self):
+        os.environ["THSR_IMPERSONATE"] = "chrome120"
+        self.cli("test", "-v")
+        self.new.assert_called_with("chrome120")
+        self.cli("book", *CLI, "--impersonate", "chrome142", "--verbose")
+        self.new.assert_called_with("chrome142")
+        for field in ("chrome142", "HTTP 200", "ms", "0.900"):
+            self.assertIn(field, self.out.getvalue())
+
+    def test_private_debug(self):
+        self.session.final = TimeoutError("sensitive-cookie secret-token private@example.invalid")
+        with self.assertRaises(SystemExit):
+            self.cli("book", *CLI, "-v", "--phone", "sensitive-phone", "--telegram-token", "secret-token")
+        self.assertIn("TimeoutError", self.out.getvalue())
+        self.assertNotRegex(self.out.getvalue(), "sensitive|secret-token|private@")
+
+
+class History(Offline):
+    def test_private_history(self):
+        self.cli("book", *CLI, "--id", "private-id", "--phone", "private-phone", "--email", "private-email")
+        path = Path(t.HISTORY_PATH)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("private", path.read_text())
+        record, = t._history()
+        self.assertEqual(set(record), {"timestamp","pnr","detail","route","date"})
+        self.assertEqual(record["route"], "台北→左營")
+        self.out.truncate(0)
+        self.cli("history")
+        self.assertIn("TEST1234", self.out.getvalue())
+        self.cli("history", "--clear")
+        self.assertEqual(t._history(), [])
+
+    def test_concurrent_writers(self):
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(t._history, [{"pnr":str(i)} for i in range(12)]))
+        self.assertEqual({r["pnr"] for r in t._history()}, {str(i) for i in range(12)})
+
+    def test_unknown_not_saved(self):
+        self.session.final = TimeoutError()
+        self.assertEqual(t.book_once(*ARGS).outcome, "UNKNOWN")
+        self.assertFalse(Path(t.HISTORY_PATH).exists())
+
+    def test_corrupt_preserved(self):
+        path = Path(t.HISTORY_PATH)
+        path.write_text("invalid")
+        self.assertTrue(t.book_once(*ARGS).success)
+        self.assertEqual(path.read_text(), "invalid")
+
+    def test_desktop_argv(self):
+        with patch.object(sys, "platform", "darwin"):
+            t._desktop_notify('quote" & newline\n')
+        argv = self.desktop.call_args.args[0]
+        self.assertEqual(argv[-1], 'quote" & newline\n')
+        self.assertNotIn("quote", argv[2])
+        self.assertFalse(self.desktop.call_args.kwargs.get("shell"))
+
+    def test_disable_desktop(self):
+        with patch.object(sys, "platform", "darwin"):
+            self.cli("book", *CLI, "--no-desktop-notify")
+        self.desktop.assert_not_called()
+
+    def test_desktop_failure(self):
+        self.desktop.side_effect = OSError
+        with patch.object(sys, "platform", "darwin"):
+            self.cli("book", *CLI)
+        self.assertEqual(len(t._history()), 1)
+        self.assertEqual(self.new.call_count, 1)

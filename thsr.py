@@ -22,6 +22,9 @@ THSR-CLI — 台灣高鐵搶票工具
 """
 
 import argparse
+import subprocess
+from email.utils import parsedate_to_datetime
+from itertools import cycle
 import json
 import os
 import random
@@ -106,6 +109,7 @@ def _time_to_minutes(hhmm: str) -> int:
 # Config（個人資料存檔）
 # ---------------------------------------------------------------------------
 
+HISTORY_PATH = os.path.expanduser("~/.thsr-cli-history.json")
 CONFIG_PATH = os.path.expanduser("~/.thsr-cli.json")
 
 
@@ -117,15 +121,47 @@ def _load_config() -> dict:
 
 
 def _save_config(cfg: dict):
-    with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(CONFIG_PATH), delete=False) as f:
+    _write_json(CONFIG_PATH, cfg)
+
+
+def _write_json(path, cfg):
+    with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(path), delete=False) as f:
         try:
             os.fchmod(f.fileno(), 0o600)
             json.dump(cfg, f, ensure_ascii=False, indent=2)
             f.close()
-            os.replace(f.name, CONFIG_PATH)
+            os.replace(f.name, path)
         finally:
             if os.path.exists(f.name):
                 os.unlink(f.name)
+
+
+def _history(record=None, clear=False):
+    # 鎖定獨立檔案，避免原子替換後另一個程序鎖到不同 inode。
+    import fcntl
+    with open(HISTORY_PATH + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if clear:
+            _write_json(HISTORY_PATH, [])
+            return []
+        try:
+            with open(HISTORY_PATH, encoding="utf-8") as f:
+                rows = json.load(f)
+        except FileNotFoundError:
+            rows = []
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("訂票紀錄格式錯誤")
+        if record is not None:
+            rows.append(record)
+            _write_json(HISTORY_PATH, rows)
+        return rows
+
+
+def _desktop_notify(detail):
+    if sys.platform == "darwin":
+        script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+        subprocess.run(["osascript", "-e", script, "--", "高鐵訂票成功", detail],
+                       timeout=3, check=True, capture_output=True)
 
 
 def cmd_config(args):
@@ -214,7 +250,10 @@ def _interactive_book_or_monitor(mode: str, args):
     date_val = date_str.split(" ")[0] if " " in date_str else date_str.replace("-", "/")
 
     # 時間
-    if mode == "monitor":
+    if args.time_range:
+        time_range = args.time_range
+        time_val = time_range.split("-")[0]
+    elif mode == "monitor":
         time_ranges = [
             "06:00-09:00  (早上)",
             "09:00-12:00  (上午)",
@@ -284,7 +323,11 @@ def _interactive_book_or_monitor(mode: str, args):
     print(f"  {from_station} → {to_station}")
     print(f"  日期: {date_val}")
     print(f"  時間: {time_range or time_val}")
-    print(f"  票數: 成人 x{adult}")
+    print(f"  票數: 成人 x{adult}、孩童 x{args.child}、愛心 x{args.disabled}、敬老 x{args.senior}、學生 x{args.student}")
+    if args.cabin == "business":
+        print("  車廂: 商務")
+    if args.train_no:
+        print(f"  車次: {args.train_no}")
     print(f"  座位: {seat_sel}")
     if wait_midnight:
         print(f"  策略: 等 00:00 搶票 ({concurrent} 並發)")
@@ -309,12 +352,36 @@ def _interactive_book_or_monitor(mode: str, args):
 # HTTP helpers
 # ---------------------------------------------------------------------------
 
-BROWSER_IMPERSONATE = "chrome120"
+BROWSER_IMPERSONATE = "chrome"
 
 
-def _new_session() -> requests.Session:
+def _debug(verbose, message, exc=None):
+    if verbose:
+        # 例外原文可能含網址、權杖或乘客資料。
+        if exc is not None:
+            reason = "逾時" if isinstance(exc, TimeoutError) else "操作失敗"
+            message += f" {type(exc).__name__}: {reason}"
+        try:
+            _log("[除錯] " + message)
+        except OSError:
+            pass
+
+
+def _http(verbose, stage, method, *args, **kwargs):
+    start = time.perf_counter()
+    try:
+        response = method(*args, **kwargs)
+    except Exception as exc:
+        _debug(verbose, f"{stage} {(time.perf_counter()-start)*1000:.1f} ms", exc)
+        raise
+    _debug(verbose, f"{stage} HTTP {getattr(response, 'status_code', '?')} {(time.perf_counter()-start)*1000:.1f} ms")
+    return response
+
+
+
+def _new_session(impersonate=BROWSER_IMPERSONATE) -> requests.Session:
     """建立模擬 Chrome TLS 指紋的 session"""
-    s = requests.Session(impersonate=BROWSER_IMPERSONATE)
+    s = requests.Session(impersonate=impersonate)
     s.headers.update({
         "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": BOOKING_PAGE,
@@ -323,8 +390,10 @@ def _new_session() -> requests.Session:
 
 
 @contextmanager
-def _owned_session():
-    session = _new_session()
+def _owned_session(impersonate=BROWSER_IMPERSONATE, verbose=False):
+    profile = impersonate if re.fullmatch(r"(chrome|edge|firefox|safari|tor)[0-9a-z_]{0,12}", impersonate) else "自訂"
+    _debug(verbose, f"TLS: {profile}")
+    session = _new_session() if impersonate == BROWSER_IMPERSONATE else _new_session(impersonate)
     try:
         yield session
     finally:
@@ -332,6 +401,22 @@ def _owned_session():
             session.close()
         except Exception:
             _log("關閉連線失敗")
+
+
+def _server_offset(session, clock=time, verbose=False):
+    for method in ("head", "get"):
+        try:
+            start = clock.time()
+            response = _http(verbose, "校時", getattr(session, method), BOOKING_PAGE, timeout=3)
+            end = clock.time()
+            date = response.headers.get("Date")
+            if date:
+                parsed = parsedate_to_datetime(date)
+                return parsed.timestamp() - (start + end) / 2 if parsed.tzinfo else 0.0
+        except Exception as exc:
+            _debug(verbose, "校時失敗，使用本機時間", exc)
+            break
+    return 0.0
 
 
 def _parse_errors(soup: BeautifulSoup) -> Optional[str]:
@@ -370,14 +455,17 @@ def _get_onnx_session():
 
 
 def _preprocess_captcha_for_model(img_bytes: bytes) -> Optional[str]:
-    """前處理 + ONNX 模型辨識驗證碼"""
+    return _preprocess_captcha_with_confidence(img_bytes)[0]
+
+
+def _preprocess_captcha_with_confidence(img_bytes: bytes) -> tuple[Optional[str], float]:
     import io
     import numpy as np
     from PIL import Image, ImageFilter, ImageEnhance
 
     session = _get_onnx_session()
     if session is None:
-        return None
+        return None, 0.0
 
     try:
         # 前處理（balanced mode）
@@ -404,18 +492,22 @@ def _preprocess_captcha_for_model(img_bytes: bytes) -> Optional[str]:
 
         # CTC greedy decode
         best = np.argmax(pred[0], axis=-1)  # (40,)
-        result, prev = [], -1
-        for b in best:
-            if b != 0 and b != prev and b - 1 < len(_CAPTCHA_CHARS):
-                result.append(_CAPTCHA_CHARS[b - 1])
+        chars, peaks = [], []
+        prev = -1
+        for i, b in enumerate(best):
+            if 1 <= b <= len(_CAPTCHA_CHARS):
+                prob = float(pred[0, i, b])
+                if b != prev:
+                    chars.append(_CAPTCHA_CHARS[b - 1])
+                    peaks.append(prob)
+                else:
+                    peaks[-1] = max(peaks[-1], prob)
             prev = b
-        text = "".join(result)
-
-        if len(text) == 4 and all(c in _CAPTCHA_CHARS for c in text):
-            return text
-    except Exception as e:
-        _log(f"模型辨識錯誤: {e}")
-    return None
+        if len(chars) == 4 and all(0 <= p <= 1 for p in peaks):
+            return "".join(chars), min(peaks)
+    except Exception as exc:
+        _log(f"模型辨識錯誤: {type(exc).__name__}")
+    return None, 0.0
 
 
 class _OCRRun:
@@ -424,15 +516,18 @@ class _OCRRun:
         self.lock = threading.Lock()
 
     def solve(self, data, manual=False):
+        return self.decode(data, manual)[0]
+
+    def decode(self, data, manual=False):
         if manual:
-            return _manual_captcha(data)
-        result = _preprocess_captcha_for_model(data)
+            return _manual_captcha(data), 1.0
+        result, confidence = _preprocess_captcha_with_confidence(data)
         with self.lock:
             self.failures = 0 if result else self.failures + 1
             fallback = self.failures >= 5
         if fallback and sys.stdin and sys.stdin.isatty():
-            return _manual_captcha(data)
-        return result
+            return _manual_captcha(data), 1.0
+        return result, confidence
 
 
 _prompt_lock = threading.Lock()
@@ -446,7 +541,6 @@ def _manual_captcha(img_bytes):
         f.write(img_bytes)
         f.flush()
         if sys.platform == "darwin":
-            import subprocess
             try:
                 subprocess.Popen(["open", f.name], stderr=subprocess.DEVNULL)
             except OSError:
@@ -458,7 +552,7 @@ def _manual_captcha(img_bytes):
             return None
 
 
-def _notify(msg, webhook_url="", telegram_token="", telegram_chat_id=""):
+def _notify(msg, webhook_url="", telegram_token="", telegram_chat_id="", verbose=False):
     destinations = []
     if webhook_url:
         host = urlsplit(webhook_url).hostname or ""
@@ -469,14 +563,20 @@ def _notify(msg, webhook_url="", telegram_token="", telegram_chat_id=""):
                              {"chat_id": telegram_chat_id, "text": msg}))
     for url, payload in destinations:
         try:
-            requests.post(url, json=payload, timeout=5).raise_for_status()
-        except Exception:
+            _http(verbose, "通知", requests.post, url, json=payload, timeout=5).raise_for_status()
+        except Exception as exc:
+            _debug(verbose, "通知", exc)
             _log("通知傳送失敗，請檢查通知設定")
 
 
-def _report(result, **notify):
+def _report(result, desktop_notify=True, **notify):
     _log(f"訂票成功! {result.detail}")
     _beep()
+    if desktop_notify:
+        try:
+            _desktop_notify(result.detail)
+        except Exception:
+            _log("桌面通知失敗")
     try:
         _notify(f"高鐵訂票成功!\n{result.detail}", **notify)
     except Exception:
@@ -647,16 +747,32 @@ def rush_book(
     seat_prefer: int = 0, concurrent: int = 3, max_retry: int = 10,
     line_token: str = "", *, target_time=None, prewarm_seconds=8, clock=time,
     manual=False, webhook_url="", telegram_token="", telegram_chat_id="",
+    sync_clock=True, sync_session=None, desktop_notify=True, verbose=False,
+    impersonate=BROWSER_IMPERSONATE, min_captcha_confidence=0.5, train_filter_range=None,
+    train_no=None, cabin="standard", child=0, disabled=0, senior=0, student=0,
 ):
     if line_token:
         _line_warning()
+    _ticket_counts(adult, child, disabled, senior, student)
+    _train_ids(train_no)
     if not manual:
         _get_onnx_session()
     deadline = clock.perf_counter()
     if isinstance(target_time, str):
         target_time = _target(date, target_time)
     if target_time:
-        deadline += target_time.timestamp() - clock.time()
+        offset = 0.0
+        if sync_clock:
+            try:
+                if sync_session is not None:
+                    offset = _server_offset(sync_session, clock, verbose)
+                else:
+                    with _owned_session(impersonate, verbose) as probe:
+                        offset = _server_offset(probe, clock, verbose)
+            except Exception as exc:
+                _debug(verbose, "校時連線失敗", exc)
+        _debug(verbose, f"時鐘偏移 {offset:+.3f} s")
+        deadline = clock.perf_counter() + (target_time.timestamp() - clock.time() - offset)
         _log(f"開賣時間: {target_time:%Y/%m/%d %H:%M:%S}")
         _wait_until(deadline - prewarm_seconds, clock)
 
@@ -679,7 +795,10 @@ def rush_book(
             if not claimed.is_set():
                 result = book_once(from_station, to_station, date, time_val, adult,
                                    personal_id, phone, email, not manual, seat_prefer,
-                                   ocr=ocr, gate=gate, claim=claim, cancelled=claimed)
+                                   train_filter_range, ocr=ocr, gate=gate, claim=claim, cancelled=claimed,
+                                   train_no=train_no, cabin=cabin, child=child, disabled=disabled,
+                                   senior=senior, student=student, verbose=verbose, impersonate=impersonate,
+                                   min_captcha_confidence=min_captcha_confidence)
         except Exception:
             result = BookingResult(False, error="工作執行失敗")
         finally:
@@ -704,7 +823,7 @@ def rush_book(
                 claimed.set()
                 raise
             if result.success:
-                _report(result, webhook_url=webhook_url, telegram_token=telegram_token,
+                _report(result, verbose=verbose, desktop_notify=desktop_notify, webhook_url=webhook_url, telegram_token=telegram_token,
                         telegram_chat_id=telegram_chat_id)
                 return result
             if result.outcome == Outcome.UNKNOWN:
@@ -716,6 +835,22 @@ def rush_book(
             clock.sleep(1)
     _log("所有輪次都失敗了")
     return None
+
+
+def _ticket_counts(adult, child, disabled, senior, student):
+    counts = (adult, child, disabled, senior, student)
+    if not all(isinstance(n, int) and n >= 0 for n in counts) or not 1 <= sum(counts) <= 10:
+        raise ValueError("各票種不得為負數，總票數須為 1–10 張")
+    return counts
+
+
+def _train_ids(train_no):
+    if train_no is None:
+        return None
+    numbers = [n.strip() for n in train_no.split(",")]
+    if not all(re.fullmatch("[0-9]+", n) for n in numbers):
+        raise ValueError("車次須為逗號分隔的數字")
+    return {n.lstrip("0") or "0" for n in numbers}
 
 
 def book_once(
@@ -731,30 +866,46 @@ def book_once(
     seat_prefer: int = 0,
     train_filter_range: tuple = None,  # (min_minutes, max_minutes) for monitor mode
     *, ocr=None, gate=None, claim=None, cancelled=None, poll_at=None, clock=time, ttl=20,
+    train_no=None, cabin="standard", child=0, disabled=0, senior=0, student=0,
+    min_captcha_confidence=0.5, impersonate=BROWSER_IMPERSONATE, verbose=False,
 ) -> BookingResult:
+    counts = _ticket_counts(adult, child, disabled, senior, student)
+    train_ids = _train_ids(train_no)
+    if cabin not in ("standard", "business") or not 0 <= min_captcha_confidence <= 1:
+        raise ValueError("車廂或驗證碼信心門檻錯誤")
     ocr = ocr or _OCRRun()
-    with _owned_session() as session:
+    with _owned_session(impersonate, verbose) as session:
         def stopped():
             return cancelled is not None and cancelled.is_set()
 
         created = clock.perf_counter()
         try:
-            r = session.get(BOOKING_PAGE, timeout=30)
-            r.raise_for_status()
-            jsession = session.cookies.get("JSESSIONID")
-            if not jsession:
-                return BookingResult(False, error="無法取得 session")
-            err, fields = _page(r.text, 1)
-            if err or stopped():
-                return BookingResult(False, error=err or "已取消")
-            src, search_by, trip_type = fields
-            img = session.get(BASE_URL + src, timeout=15)
-            img.raise_for_status()
-            if stopped():
-                return BookingResult(False, error="已取消")
-            captcha = ocr.solve(img.content, manual=not auto_captcha)
-            if not captcha:
-                return BookingResult(False, error="驗證碼辨識失敗")
+            for _ in range(3):
+                if stopped():
+                    return BookingResult(False, error="已取消")
+                r = _http(verbose, "首頁", session.get, BOOKING_PAGE, timeout=30)
+                r.raise_for_status()
+                jsession = session.cookies.get("JSESSIONID")
+                if not jsession:
+                    return BookingResult(False, error="無法取得 session")
+                err, fields = _page(r.text, 1)
+                if err or stopped():
+                    return BookingResult(False, error="首頁驗證失敗" if err else "已取消")
+                src, search_by, trip_type = fields
+                img = _http(verbose, "驗證碼", session.get, BASE_URL + src, timeout=15)
+                img.raise_for_status()
+                if stopped():
+                    return BookingResult(False, error="已取消")
+                start = time.perf_counter()
+                captcha, confidence = ocr.decode(img.content, manual=not auto_captcha)
+                if auto_captcha:
+                    _debug(verbose, f"OCR 信心 {confidence:.3f} {(time.perf_counter()-start)*1000:.1f} ms")
+                if not captcha:
+                    return BookingResult(False, error="驗證碼辨識失敗")
+                if not auto_captcha or confidence >= min_captcha_confidence:
+                    break
+            else:
+                return BookingResult(False, error="驗證碼信心不足")
             if gate is not None:
                 gate.wait()
             if poll_at is not None:
@@ -763,16 +914,33 @@ def book_once(
                     return BookingResult(False, error="預熱已過期")
             if stopped():
                 return BookingResult(False, error="已取消")
-            return _transaction(session, jsession, search_by, trip_type, captcha,
-                                from_station, to_station, date, time_val, adult, personal_id,
-                                phone, email, seat_prefer, train_filter_range, stopped, claim)
-        except Exception:
+            result = _transaction(session, jsession, search_by, trip_type, captcha,
+                                  from_station, to_station, date, time_val, adult, personal_id,
+                                  phone, email, seat_prefer, train_filter_range, stopped, claim,
+                                  counts=counts, cabin=cabin, train_ids=train_ids, verbose=verbose)
+        except Exception as exc:
+            _debug(verbose, "連線或解析", exc)
             return BookingResult(False, error="連線或頁面解析失敗")
+    for private in (personal_id, phone, email, jsession):
+        if isinstance(private, str) and private:
+            result.error = result.error.replace(private, "****")
+            result.detail = result.detail.replace(private, "****")
+    if result.success:
+        try:
+            _history(dict(timestamp=datetime.now(TW_TZ).isoformat(timespec="seconds"),
+                          pnr=result.pnr, detail=result.detail, date=date,
+                          route=f"{STATION_NAMES[from_station]}→{STATION_NAMES[to_station]}"))
+        except Exception as exc:
+            _debug(verbose, "寫入紀錄", exc)
+            _log("訂票成功，但無法儲存紀錄")
+    return result
 
 
 def _transaction(session, jsession, search_by, trip_type, captcha,
                  from_station, to_station, date, time_val, adult, personal_id,
-                 phone, email, seat_prefer, train_filter_range, stopped, claim):
+                 phone, email, seat_prefer, train_filter_range, stopped, claim,
+                 *, counts=None, cabin="standard", train_ids=None, verbose=False):
+    counts = counts or (adult, 0, 0, 0, 0)
     payload = {
         "selectStartStation": str(from_station),
         "selectDestinationStation": str(to_station),
@@ -783,30 +951,31 @@ def _transaction(session, jsession, search_by, trip_type, captcha,
         "homeCaptcha:securityCode": captcha,
         "seatCon:seatRadioGroup": str(seat_prefer),
         "BookingS1Form:hf:0": "",
-        "trainCon:trainRadioGroup": "0",  # 標準車廂
-        "ticketPanel:rows:0:ticketAmount": f"{adult}F",
-        "ticketPanel:rows:1:ticketAmount": "0H",
-        "ticketPanel:rows:2:ticketAmount": "0W",
-        "ticketPanel:rows:3:ticketAmount": "0E",
-        "ticketPanel:rows:4:ticketAmount": "0P",
+        "trainCon:trainRadioGroup": "1" if cabin == "business" else "0",
     }
+    for i, (amount, code) in enumerate(zip(counts, "FHWEP")):
+        payload[f"ticketPanel:rows:{i}:ticketAmount"] = f"{amount}{code}"
 
     try:
-        r = session.post(
+        r = _http(verbose, "查詢", session.post,
             SUBMIT_FORM.format(jsession),
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             data=payload,
             timeout=30,
         )
         r.raise_for_status()
-    except Exception:
+    except Exception as exc:
+        _debug(verbose, "查詢失敗", exc)
         return BookingResult(False, error="表單送出失敗")
 
     err, trains = _page(r.text, 2)
     if err or stopped():
         return BookingResult(False, error=err or "已取消")
-    if any(not all(t[k] for k in ("id", "depart", "arrive", "form_value")) for t in trains):
+    if any(not all(t[k] for k in ("id", "depart", "arrive", "form_value"))
+           or not re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", t["depart"]) for t in trains):
         return BookingResult(False, error="班次資料不完整")
+    if train_ids is not None:
+        trains = [t for t in trains if (t["id"].lstrip("0") or "0") in train_ids]
     if not trains:
         return BookingResult(False, error="查無可用班次")
 
@@ -820,11 +989,12 @@ def _transaction(session, jsession, search_by, trip_type, captcha,
                 selected = t
                 break
         if not selected:
-            available = ", ".join(f"{t['id']}({t['depart']})" for t in trains[:5])
-            return BookingResult(False, error=f"時間範圍內無班次 (可用: {available})")
+            return BookingResult(False, error="時間範圍內無班次")
     else:
         selected = trains[0]
 
+    if not re.fullmatch(r"[0-9]{1,6}", selected["id"]) or not re.fullmatch(r"\d{1,2}:\d{2}", selected["arrive"]):
+        return BookingResult(False, error="班次資料格式錯誤")
     _log(f"選擇班次: {selected['id']} {selected['depart']}→{selected['arrive']}")
 
     train_payload = {
@@ -832,14 +1002,15 @@ def _transaction(session, jsession, search_by, trip_type, captcha,
         "BookingS2Form:hf:0": "",
     }
     try:
-        r = session.post(
+        r = _http(verbose, "選車", session.post,
             CONFIRM_TRAIN,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             data=train_payload,
             timeout=30,
         )
         r.raise_for_status()
-    except Exception:
+    except Exception as exc:
+        _debug(verbose, "選車失敗", exc)
         return BookingResult(False, error="選擇班次失敗")
 
     err, member_radio = _page(r.text, 3)
@@ -863,25 +1034,27 @@ def _transaction(session, jsession, search_by, trip_type, captcha,
     if claim and not claim():
         return BookingResult(False, error="已取消")
     try:
-        r = session.post(CONFIRM_TICKET, data=confirm_payload, timeout=30, allow_redirects=False,
+        r = _http(verbose, "確認", session.post, CONFIRM_TICKET, data=confirm_payload, timeout=30, allow_redirects=False,
                          headers={"Content-Type": "application/x-www-form-urlencoded"})
         if r.status_code in (301, 302, 303):
             location = urljoin(CONFIRM_TICKET, r.headers["Location"])
             if urlsplit(location)[:2] != urlsplit(BASE_URL)[:2]:
                 raise ValueError
-            r = session.get(location, timeout=30, allow_redirects=False)
+            r = _http(verbose, "訂位結果", session.get, location, timeout=30, allow_redirects=False)
         r.raise_for_status()
         if not 200 <= r.status_code < 300:
             raise ValueError
         err, data = _page(r.text, 4)
         if err and "pnr-code" not in r.text:
             return BookingResult(False, error=err)
-        if not err and data[0] and not any(c.isspace() for c in data[0]):
+        if (not err and data[0] and not any(c.isspace() for c in data[0])
+                and not any(v in data[0] for v in (personal_id, phone, email, jsession)
+                            if isinstance(v, str) and len(v) >= 5)):
             pnr, price = data
             detail = f"取票代號: {pnr} | 班次: {selected['id']} | {selected['depart']}→{selected['arrive']} | 金額: {price}"
             return BookingResult(True, pnr=pnr, detail=detail)
-    except Exception:
-        pass
+    except Exception as exc:
+        _debug(verbose, "確認結果不明", exc)
     return BookingResult(False, error="訂票結果不明，請先查詢訂位紀錄，勿重複訂票", unknown=True)
 
 
@@ -919,8 +1092,12 @@ def _validate(args):
         datetime.strptime(args.date, "%Y/%m/%d")
     except ValueError:
         raise ValueError("日期無效") from None
-    if args.adult <= 0:
-        raise ValueError("成人票數須為正數")
+    _ticket_counts(args.adult, args.child, args.disabled, args.senior, args.student)
+    _train_ids(args.train_no)
+    if not 0 <= args.min_captcha_confidence <= 1:
+        raise ValueError("驗證碼信心門檻須介於 0 和 1")
+    if args.command == "monitor" and not 0 < args.peak_interval_min <= args.peak_interval_max:
+        raise ValueError("尖峰監控間隔錯誤")
     times = args.time_range.split("-") if getattr(args, "time_range", None) else [args.time]
     if len(times) != (2 if getattr(args, "time_range", None) else 1) or any(
             not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", v.strip()) for v in times):
@@ -944,22 +1121,27 @@ def _run(args):
     if args.line_token:
         _line_warning()
     notify = dict(webhook_url=args.webhook_url, telegram_token=args.telegram_token,
-                  telegram_chat_id=args.telegram_chat_id)
+                  telegram_chat_id=args.telegram_chat_id, desktop_notify=not args.no_desktop_notify)
     span = getattr(args, "time_range", None)
     start = span.split("-")[0] if span else args.time
     booking = dict(from_station=STATIONS[args.from_station], to_station=STATIONS[args.to_station],
                    date=args.date, time_val=_time_form_value(start), adult=args.adult,
                    personal_id=args.id, phone=args.phone, email=args.email,
-                   seat_prefer={"any": 0, "window": 1, "aisle": 2}[args.seat])
+                   seat_prefer={"any": 0, "window": 1, "aisle": 2}[args.seat],
+                   child=args.child, disabled=args.disabled, senior=args.senior, student=args.student,
+                   train_no=args.train_no, cabin=args.cabin, impersonate=args.impersonate,
+                   verbose=args.verbose, min_captcha_confidence=args.min_captcha_confidence)
     _log(f"{args.from_station}→{args.to_station} {args.date} {span or start}")
+    if span:
+        booking["train_filter_range"] = tuple(map(_time_to_minutes, span.split("-")))
     if args.command == "monitor":
-        if span:
-            booking["train_filter_range"] = tuple(map(_time_to_minutes, span.split("-")))
-        return _monitor_loop(booking, args.interval_min, args.interval_max, args.manual_captcha, notify)
+        return _monitor_loop(booking, args.interval_min, args.interval_max, args.manual_captcha, notify,
+                             peak_interval_min=args.peak_interval_min, peak_interval_max=args.peak_interval_max,
+                             peak_boost=not args.no_peak_boost)
     if target:
         result = rush_book(**booking, concurrent=args.concurrent, max_retry=args.retry,
                            target_time=target, prewarm_seconds=args.prewarm_seconds,
-                           manual=args.manual_captcha, **notify)
+                           sync_clock=not args.no_sync_clock, manual=args.manual_captcha, **notify)
         if not result or not result.success:
             sys.exit(1)
         return
@@ -967,7 +1149,7 @@ def _run(args):
     for attempt in range(args.retry):
         result = book_once(**booking, auto_captcha=not args.manual_captcha, ocr=ocr)
         if result.success:
-            _report(result, **notify)
+            _report(result, verbose=args.verbose, **notify)
             return
         _log(result.error)
         if result.outcome == Outcome.UNKNOWN:
@@ -977,18 +1159,30 @@ def _run(args):
     sys.exit(1)
 
 
-def _monitor_loop(booking, interval_min=30, interval_max=90, manual=False, notify=None, clock=time):
+def _slots(span):
+    lo, hi = span
+    minutes = range(lo, hi + 1, 120) if hi - lo > 120 else (lo,)
+    return list(dict.fromkeys(_time_form_value(f"{m//60:02}:{m%60:02}") for m in minutes))
+
+
+def _monitor_loop(booking, interval_min=30, interval_max=90, manual=False, notify=None, clock=time,
+                  *, peak_interval_min=10, peak_interval_max=20, peak_boost=True):
     # 一輪只持有一個 session，等待期間不跨執行緒交接。
     ocr = _OCRRun()
+    booking = booking.copy()
+    span = booking.get("train_filter_range")
+    slots = cycle(_slots(span)) if span and span[1] - span[0] > 120 else None
     poll = clock.perf_counter()
     failures = 0
     try:
         while True:
             _wait_until(poll - (0 if manual else 8), clock)
+            if slots:
+                booking["time_val"] = next(slots)
             result = book_once(**booking, auto_captcha=not manual, ocr=ocr,
                                poll_at=poll, clock=clock, ttl=20 if not manual else 120)
             if result.success:
-                _report(result, **(notify or {}))
+                _report(result, verbose=booking.get("verbose", False), **(notify or {}))
                 return result
             _log(result.error)
             if result.outcome == Outcome.UNKNOWN:
@@ -1000,7 +1194,11 @@ def _monitor_loop(booking, interval_min=30, interval_max=90, manual=False, notif
                 delay = min(30, 2 ** failures)
             else:
                 failures = 0
-                delay = random.uniform(interval_min, interval_max)
+                now = datetime.fromtimestamp(clock.time(), TW_TZ)
+                if peak_boost and now.hour == 0 and now.minute < 30:
+                    delay = random.uniform(min(interval_min, peak_interval_min), min(interval_max, peak_interval_max))
+                else:
+                    delay = random.uniform(interval_min, interval_max)
             poll = clock.perf_counter() + delay
             if delay <= 8:
                 _wait_until(poll, clock)
@@ -1008,20 +1206,24 @@ def _monitor_loop(booking, interval_min=30, interval_max=90, manual=False, notif
         _log("已停止監控")
 
 
-def cmd_test():
+def cmd_test(verbose=False, impersonate=BROWSER_IMPERSONATE):
     try:
-        with _owned_session() as session:
-            r = session.get(BOOKING_PAGE, timeout=30)
+        with _owned_session(impersonate, verbose) as session:
+            r = _http(verbose, "首頁", session.get, BOOKING_PAGE, timeout=30)
             r.raise_for_status()
             err, fields = _page(r.text, 1)
             if err or not session.cookies.get("JSESSIONID"):
                 sys.exit("連線測試失敗：找不到訂票表單或 session")
-            img = session.get(BASE_URL + fields[0], timeout=15)
+            img = _http(verbose, "驗證碼", session.get, BASE_URL + fields[0], timeout=15)
             img.raise_for_status()
-            if not _preprocess_captcha_for_model(img.content):
+            start = time.perf_counter()
+            text, confidence = _preprocess_captcha_with_confidence(img.content)
+            _debug(verbose, f"OCR 信心 {confidence:.3f} {(time.perf_counter()-start)*1000:.1f} ms")
+            if not text:
                 sys.exit("驗證碼辨識失敗")
             _log("連線測試完成!")
-    except Exception:
+    except Exception as exc:
+        _debug(verbose, "連線測試", exc)
         sys.exit("連線測試失敗")
 
 
@@ -1034,12 +1236,26 @@ def _beep():
 # CLI
 # ---------------------------------------------------------------------------
 
+def _diagnostics(p):
+    p.add_argument("-v", "--verbose", action="store_true", help="顯示連線及辨識耗時")
+    p.add_argument("--impersonate", default=os.getenv("THSR_IMPERSONATE") or BROWSER_IMPERSONATE,
+                   help="curl_cffi 瀏覽器設定（預設 chrome）")
+
+
 def _add_common_args(p, require_personal=False):
     """加入 book/monitor 共用的參數"""
     cfg = _load_config()
     p.add_argument("--from", dest="from_station", help="出發站 (例: 台北)")
     p.add_argument("--to", dest="to_station", help="到達站 (例: 左營)")
     p.add_argument("--date", help="搭車日期 (YYYY/MM/DD 或 YYYY-MM-DD)")
+    _diagnostics(p)
+    p.add_argument("--time-range", help="時間範圍 HH:MM-HH:MM")
+    p.add_argument("--train-no", help="限定車次，以逗號分隔")
+    p.add_argument("--cabin", choices=["standard", "business"], default="standard", help="標準或商務車廂")
+    for flag, label in (("child", "孩童"), ("disabled", "愛心"), ("senior", "敬老"), ("student", "大學生")):
+        p.add_argument("--" + flag, type=int, default=0, help=label + "票數")
+    p.add_argument("--min-captcha-confidence", type=float, default=0.5, help="驗證碼最低信心值（0 停用）")
+    p.add_argument("--no-desktop-notify", action="store_true", help="停用 macOS 通知")
     p.add_argument("--adult", type=int, default=1, help="成人票數 (預設: 1)")
     p.add_argument("--id", default=os.getenv("THSR_ID") or cfg.get("id", ""), help="身分證字號 (已儲存則自動帶入)")
     p.add_argument("--phone", default=os.getenv("THSR_PHONE") or cfg.get("phone", ""), help="手機號碼")
@@ -1070,6 +1286,7 @@ def main():
     p_book.add_argument("--concurrent", type=int, default=3, help="--wait 模式並發 session 數 (預設: 3)")
     p_book.add_argument("--retry", type=int, default=10, help="最大重試次數 (預設: 10)")
 
+    p_book.add_argument("--no-sync-clock", action="store_true", help="停用伺服器校時")
     p_book.add_argument("--prewarm-seconds", type=int, default=8, help="提前預熱秒數（預設 8）")
     p_book.add_argument("--target-time", help="指定開賣時間 YYYY/MM/DD HH:MM:SS（台灣時間）")
 
@@ -1077,7 +1294,9 @@ def main():
     p_mon = sub.add_parser("monitor", help="監控退票模式")
     _add_common_args(p_mon)
     p_mon.add_argument("--time", default="08:00", help="出發時間 HH:MM")
-    p_mon.add_argument("--time-range", help="時間範圍 HH:MM-HH:MM (例: 07:00-10:00)")
+    p_mon.add_argument("--peak-interval-min", type=int, default=10, help="尖峰最短間隔秒數")
+    p_mon.add_argument("--peak-interval-max", type=int, default=20, help="尖峰最長間隔秒數")
+    p_mon.add_argument("--no-peak-boost", action="store_true", help="停用午夜加速")
     p_mon.add_argument("--interval-min", type=int, default=30, help="最短查詢間隔秒數 (預設: 30)")
     p_mon.add_argument("--interval-max", type=int, default=90, help="最長查詢間隔秒數 (預設: 90)")
 
@@ -1097,7 +1316,9 @@ def main():
     sub.add_parser("stations", help="列出所有車站")
 
     # -- test --
-    sub.add_parser("test", help="測試與高鐵系統的連線")
+    _diagnostics(sub.add_parser("test", help="測試與高鐵系統的連線"))
+    history = sub.add_parser("history", help="檢視訂票紀錄")
+    history.add_argument("--clear", action="store_true", help="清空本機訂票紀錄")
 
     args = parser.parse_args()
 
@@ -1120,7 +1341,18 @@ def main():
         return
 
     if args.command == "test":
-        cmd_test()
+        cmd_test(args.verbose, args.impersonate)
+        return
+
+    if args.command == "history":
+        try:
+            rows = _history(clear=args.clear)
+            if not rows:
+                print("已清空訂票紀錄" if args.clear else "尚無訂票紀錄")
+            for row in reversed(rows):
+                print(row["timestamp"], row["route"], row["date"], row["detail"])
+        except (OSError, ValueError, KeyError):
+            sys.exit("無法讀取或更新訂票紀錄")
         return
 
     if not args.from_station or not args.to_station or not args.date:

@@ -69,7 +69,22 @@ uv run thsr.py monitor \
   --adult 2
 ```
 
-每 30-90 秒掃一次，偵測到指定時段有票就自動搶。下次查詢前才準備新連線，過期即丟棄。驗證碼失敗會退避 2–30 秒。
+平時每 30–90 秒查詢一次。台灣時間 00:00 至 00:30 前預設縮短為 10–20 秒，原設定更快時取較短值。超過兩小時的範圍每輪改查下一個時段，例如 06:00–12:00 依序查 06、08、10、12 點，再回到 06 點。下次查詢前才準備新連線，過期即丟棄。驗證碼失敗會退避 2–30 秒。
+
+### 限定班次與票種
+
+`book`（含定時）和 `monitor` 均可同時指定時間、車次及車廂。只會選取符合所有條件的班次，時間含起訖兩端。
+
+```bash
+uv run thsr.py book --from 台北 --to 左營 --date 2027/04/23 \
+  --time-range 08:00-10:00 --train-no 132,136 --cabin business --adult 1 --child 1
+```
+
+車廂預設 `standard`。成人票預設 1 張，其他票種為 `--child`、`--disabled`、`--senior`、`--student`，各預設 0 張。合計須為 1–10 張；不買成人票時請指定 `--adult 0`。
+
+### 訂票紀錄
+
+`uv run thsr.py history` 顯示成功紀錄，`uv run thsr.py history --clear` 只清空本機紀錄，不會取消訂位。紀錄存於 `~/.thsr-cli-history.json`（權限 600），含取票代號、時間、路線、日期和訂票摘要，不含乘客聯絡資料或身分證字號。
 
 ### 測試連線
 
@@ -82,6 +97,12 @@ uv run thsr.py test
 | 選項 | 說明 |
 |---|---|
 | `--seat window/aisle` | 靠窗或走道 |
+| `--no-sync-clock` | 定時訂票停用 HTTP Date 校時；校時失敗也使用本機時間 |
+| `--min-captcha-confidence` | 預設 0.5，低於門檻最多換 2 張，仍不足則該次不送出。設 0 停用 |
+| `--peak-interval-min`、`--peak-interval-max` | 午夜監控間隔秒數；`--no-peak-boost` 停用 |
+| `--no-desktop-notify` | 停用 macOS 訂票成功通知 |
+| `-v`、`--verbose` | book、monitor、test 顯示 HTTP 狀態、耗時、辨識信心與連線資訊 |
+| `--impersonate` | curl_cffi 設定，依序採用命令列、`THSR_IMPERSONATE`、`chrome` |
 | `--manual-captcha` | 手動輸入驗證碼 |
 | `--prewarm-seconds N` | 提前準備秒數（預設 8） |
 | `--webhook-url URL` | Discord（content）或 Slack／一般 Webhook（text） |
@@ -128,7 +149,7 @@ docker compose up -d monitor
 │                           ▼                          │
 │  ┌─────────────────────────────────────────┐         │
 │  │          HTTP Client (curl_cffi)        │         │
-│  │   模擬 Chrome 120 TLS 指紋 (JA3/JA4)    │         │
+│  │   模擬 Chrome TLS 指紋 (JA3/JA4)    │         │
 │  │   繞過 Akamai Bot Manager 偵測          │         │
 │  └─────────────┬───────────────────────────┘         │
 │                │                                     │
@@ -144,20 +165,6 @@ docker compose up -d monitor
 │                                                      │
 └──────────────────────────────────────────────────────┘
 ```
-
-### 繞過 Akamai CDN 偵測
-
-高鐵訂票系統 (`irs.thsrc.com.tw`) 由 Akamai CDN 保護，會透過 TLS 指紋（JA3/JA4）偵測非瀏覽器流量。
-
-- **原生 `requests`**: TLS handshake 成功，但 HTTP 請求完全無回應（被靜默丟棄）
-- **`curl_cffi`**: 使用 curl-impersonate 模擬 Chrome 120 的完整 TLS 指紋，包含 cipher suite 順序、extensions、ALPN 等，CDN 無法區分與真實瀏覽器的差異
-
-```python
-from curl_cffi import requests
-session = requests.Session(impersonate="chrome120")
-```
-
-> 注意：GCP/AWS 等雲端 IP 段會被 Akamai 在 IP 層級封鎖，此時即使 TLS 指紋正確也無法連線。建議在家用網路或非雲端 IP 環境下使用。
 
 ### 驗證碼 OCR 模型
 
